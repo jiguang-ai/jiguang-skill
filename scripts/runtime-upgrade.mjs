@@ -1,0 +1,889 @@
+import { Buffer } from "node:buffer";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  accessSync,
+  constants,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  closeSync,
+  fstatSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import path from "node:path";
+import { homedir } from "node:os";
+import { pathToFileURL } from "node:url";
+import {
+  plainFile as readRuntimeFile,
+  physicalDirectory as runtimeDirectory,
+} from "./runtime-files.mjs";
+
+const digest = (value) =>
+  createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const version = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u;
+const fail = (code) => {
+  throw Error(code);
+};
+const day = 86400000;
+
+export function readSkillTree(root, { plainFile, physicalDirectory }) {
+  if (!physicalDirectory(root)) fail("SETUP_UPGRADE_SOURCE_INVALID");
+  const files = new Map();
+  let size = 0,
+    directories = 0;
+  const visit = (directory, relative = "") => {
+    if (++directories > 512 || relative.split("/").length > 32)
+      fail("SETUP_UPGRADE_SOURCE_INVALID");
+    for (const item of readdirSync(directory, { withFileTypes: true }).sort(
+      (a, b) => a.name.localeCompare(b.name, "en"),
+    )) {
+      const name = relative ? relative + "/" + item.name : item.name,
+        filename = path.join(directory, item.name);
+      if (item.isDirectory()) {
+        physicalDirectory(filename);
+        visit(filename, name);
+      } else if (item.isFile()) {
+        const bytes = plainFile(filename, 2 * 1024 * 1024);
+        size += bytes.length;
+        if (size > 16 * 1024 * 1024 || files.size >= 512)
+          fail("SETUP_UPGRADE_SOURCE_INVALID");
+        files.set(name, bytes);
+      } else fail("SETUP_UPGRADE_SOURCE_INVALID");
+    }
+  };
+  visit(root);
+  return files;
+}
+
+const fileDigest = (files) =>
+  digest(
+    [...files]
+      .sort(([a], [b]) => a.localeCompare(b, "en"))
+      .map(([name, bytes]) => [
+        name,
+        createHash("sha256").update(bytes).digest("hex"),
+      ]),
+  );
+
+/** 仅协调现有 CLI 版本查询与运行时安装，不增加网络出口或执行下载脚本。 */
+export function createSkillUpgrade({
+  home,
+  metadata,
+  skillRoot,
+  selected,
+  prepare,
+  execute,
+  environment,
+  plainFile,
+  physicalDirectory,
+  now = Date.now,
+  checkpoint = () => {},
+  writeLockOwner = writeFileSync,
+}) {
+  skillRoot = path.resolve(skillRoot);
+  const stateRoot = path.join(
+    home,
+    ".jiguang-cli",
+    "state",
+    "skill-updates",
+    digest(skillRoot),
+  );
+  const stateFile = path.join(stateRoot, "state.json");
+  const journal = path.join(stateRoot, "transaction.json");
+  const display = (filename) =>
+    filename.startsWith(home + path.sep)
+      ? "~/" + path.relative(home, filename).split(path.sep).join("/")
+      : filename;
+  const readJson = (filename, maximum = 16384) =>
+    JSON.parse(plainFile(filename, maximum).toString("utf8"));
+  const tree = (root) => readSkillTree(root, { plainFile, physicalDirectory });
+  function source() {
+    const files = tree(skillRoot),
+      text = files.get("SKILL.md")?.toString("utf8") ?? "";
+    if (
+      !/^name: jiguang-skill\s*$/mu.test(text) ||
+      !text.includes(`  version: "${metadata.cliVersion}"`)
+    )
+      fail("SETUP_UPGRADE_SOURCE_INVALID");
+    const distribution = /^ {2}distribution: ["']?([a-z-]+)["']?\s*$/mu.exec(
+      text,
+    )?.[1];
+    const info = files.has("reference/source-info.json")
+      ? JSON.parse(files.get("reference/source-info.json").toString("utf8"))
+      : undefined;
+    if (
+      distribution !== "cli-managed" &&
+      (info?.schemaVersion !== 1 ||
+        info.skill !== "jiguang-skill" ||
+        info.distribution !== distribution)
+    )
+      fail("SETUP_UPGRADE_SOURCE_INVALID");
+    const kind =
+      distribution === "marketplace"
+        ? "marketplace"
+        : distribution === "standalone"
+          ? "standalone"
+          : distribution === "cli-managed"
+            ? "managed"
+            : "unknown";
+    if (kind === "unknown") fail("SETUP_UPGRADE_SOURCE_INVALID");
+    const identity = lstatSync(skillRoot);
+    let writable = true;
+    try {
+      accessSync(skillRoot, constants.W_OK);
+      accessSync(path.dirname(skillRoot), constants.W_OK);
+    } catch {
+      writable = false;
+    }
+    return {
+      kind,
+      writable,
+      binding: digest({
+        root: skillRoot,
+        dev: identity.dev,
+        ino: identity.ino,
+        files: fileDigest(files),
+      }),
+      files,
+    };
+  }
+  function saved() {
+    try {
+      const value = readJson(stateFile);
+      return value.schemaVersion === 1 &&
+        value.currentVersion === metadata.cliVersion
+        ? value
+        : {};
+    } catch {
+      return {};
+    }
+  }
+  function save(value) {
+    physicalDirectory(stateRoot, true, true);
+    const temporary = path.join(stateRoot, ".state-" + randomUUID());
+    writeFileSync(
+      temporary,
+      JSON.stringify({
+        ...value,
+        schemaVersion: 1,
+        currentVersion: metadata.cliVersion,
+      }) + "\n",
+      { mode: 0o600, flag: "wx" },
+    );
+    try {
+      renameSync(temporary, stateFile);
+    } finally {
+      try {
+        rmSync(temporary);
+      } catch {
+        /* 不改变检查或升级结果。 */
+      }
+    }
+  }
+  function cliResult(found, args, timeout = 15000) {
+    const result = execute(
+      found.entry,
+      args,
+      { ...environment, JIGUANG_NO_UPDATE_CHECK: "1" },
+      undefined,
+      timeout,
+    );
+    let payload;
+    try {
+      payload = JSON.parse(result.stdout);
+    } catch {
+      fail("SETUP_UPGRADE_CHECK_FAILED");
+    }
+    if (
+      result.status !== 0 ||
+      payload.status !== "completed" ||
+      payload.command !== "upgrade"
+    )
+      fail("SETUP_UPGRADE_CHECK_FAILED");
+    return payload.data;
+  }
+  function latest(found, automatic) {
+    const previous = saved(),
+      time = now();
+    if (
+      automatic &&
+      previous.checkedAt <= time &&
+      time - previous.checkedAt < day
+    )
+      return previous.check;
+    let result;
+    try {
+      result = cliResult(
+        found,
+        ["upgrade", "--check", "--json"],
+        automatic ? 1200 : 15000,
+      );
+    } catch (error) {
+      if (!automatic) throw error;
+      save({ ...previous, checkedAt: time, check: null });
+      return undefined;
+    }
+    if (
+      !result ||
+      !version.test(result.latestVersion ?? "") ||
+      result.currentVersion !== metadata.cliVersion ||
+      !["latest", "beta"].includes(result.channel) ||
+      !["update_available", "up_to_date", "local_newer"].includes(result.status)
+    )
+      fail("SETUP_UPGRADE_CHECK_FAILED");
+    const check = {
+      status: result.status,
+      latestVersion: result.latestVersion,
+      channel: result.channel,
+    };
+    save({ ...previous, checkedAt: time, check });
+    return check;
+  }
+  function check({ automatic = false } = {}) {
+    if (!metadata.publicInstallEnabled)
+      return { state: "blocked", code: "SETUP_PUBLIC_RUNTIME_UNAVAILABLE" };
+    const found = selected();
+    if (!found)
+      return {
+        state: "needs-install",
+        code: "SETUP_NOT_READY",
+        next: "check-and-install-runtime-first",
+      };
+    const update = latest(found, automatic);
+    if (!update)
+      return { state: "check-unavailable", code: "SETUP_UPGRADE_CHECK_FAILED" };
+    if (update.status !== "update_available")
+      return {
+        state: "up-to-date",
+        currentVersion: metadata.cliVersion,
+        ...(update ? { latestVersion: update.latestVersion } : {}),
+      };
+    if (automatic)
+      return {
+        state: "update-available",
+        currentVersion: metadata.cliVersion,
+        ...update,
+      };
+    const origin = source();
+    if (origin.kind === "marketplace" || !origin.writable)
+      return {
+        state: "needs-channel-update",
+        code:
+          origin.kind === "marketplace"
+            ? "SETUP_MARKETPLACE_UPDATE_REQUIRED"
+            : "SETUP_UPGRADE_PERMISSION_REQUIRED",
+        ...update,
+        next: "update-skill-through-original-channel",
+      };
+    if (found.buildTarget !== "release")
+      return { state: "blocked", code: "SETUP_UPGRADE_DEBUG_MANUAL_REQUIRED" };
+    let hostPlan;
+    if (found.route === "existing") {
+      const preview = cliResult(found, [
+        "upgrade",
+        "--version",
+        update.latestVersion,
+        "--channel",
+        update.channel,
+        "--dry-run",
+        "--json",
+      ]);
+      if (
+        preview?.state !== "planned" ||
+        preview.plan?.targetVersion !== update.latestVersion
+      )
+        fail("SETUP_UPGRADE_CHECK_FAILED");
+      hostPlan = preview.plan;
+    } else if (
+      origin.kind === "managed" &&
+      !skillRoot.startsWith(
+        path.join(home, ".jiguang-cli", "skills", "jiguang-skill") + path.sep,
+      )
+    ) {
+      return {
+        state: "needs-channel-update",
+        code: "SETUP_UPGRADE_SOURCE_INVALID",
+        next: "update-original-cli-or-skill-channel",
+      };
+    }
+    const plan = {
+      schemaVersion: 1,
+      action: "upgrade-skill-runtime",
+      currentVersion: metadata.cliVersion,
+      targetVersion: update.latestVersion,
+      channel: update.channel,
+      route: found.route,
+      source: origin.kind,
+      registry: metadata.registry,
+      packages: [metadata.cliPackage, "@jiguang_organization/product-jpush"],
+      skill: "jiguang-skill",
+      skillDirectory: display(skillRoot),
+      runtimeDirectory:
+        found.route === "private"
+          ? `~/.jiguang-cli/data/skill-runtime/${update.latestVersion}-${process.platform}-${process.arch}/`
+          : "existing-cli-installation",
+      sourceBinding: origin.binding,
+      hostBinding: digest({ entry: realpathSync(found.entry), hostPlan }),
+      ...(hostPlan ? { hostPlan } : {}),
+      backup:
+        origin.kind === "standalone"
+          ? "sibling-directory-before-activation"
+          : "managed-previous-version",
+      recoveryReceipt: display(journal),
+      recoveryProgram: display(
+        path.join(
+          found.route === "private"
+            ? path.join(
+                home,
+                ".jiguang-cli/data/skill-runtime",
+                `${update.latestVersion}-${process.platform}-${process.arch}`,
+                "node_modules",
+                metadata.cliPackage,
+              )
+            : path.dirname(path.dirname(found.entry)),
+          "skills/jiguang-skill/scripts/runtime-upgrade.mjs",
+        ),
+      ),
+      login: false,
+    };
+    return {
+      state: "needs-update",
+      plan,
+      approvalHash: digest(plan),
+      skipped: saved().skippedVersion === update.latestVersion,
+    };
+  }
+  function bundleFiles(found, target) {
+    const root = path.join(
+        path.dirname(path.dirname(found.entry)),
+        "skills",
+        "jiguang-skill",
+      ),
+      files = tree(root);
+    const info = JSON.parse(
+      files.get("reference/runtime-packages.json")?.toString("utf8") ?? "null",
+    );
+    const text = files.get("SKILL.md")?.toString("utf8") ?? "";
+    if (
+      info?.cliPackage !== metadata.cliPackage ||
+      info.cliVersion !== target ||
+      info.productVersion !== target ||
+      info.buildTarget !== "release" ||
+      !info.publicInstallEnabled ||
+      !text.includes(`  version: "${target}"`) ||
+      !files.has("scripts/runtime.mjs") ||
+      !files.has("scripts/runtime-upgrade.mjs") ||
+      !files.has("scripts/runtime-files.mjs")
+    )
+      fail("SETUP_UPGRADE_VERIFY_FAILED");
+    return files;
+  }
+  function activateStandalone(files, origin, runtimeFound, lockIdentity) {
+    if (source().binding !== origin.binding)
+      fail("SETUP_UPGRADE_SOURCE_CHANGED");
+    const parent = path.dirname(skillRoot);
+    physicalDirectory(parent);
+    const staged = path.join(parent, ".jiguang-skill-update-" + randomUUID()),
+      backup = path.join(parent, ".jiguang-skill-backup-" + randomUUID());
+    mkdirSync(staged, { mode: 0o700 });
+    const stagedIdentity = lstatSync(staged),
+      parentIdentity = lstatSync(parent);
+    try {
+      const next = new Map(files);
+      for (const [name, bytes] of origin.files)
+        if (
+          (name.startsWith("assets/") ||
+            name.startsWith("agents/") ||
+            name === "LICENSE.md") &&
+          !next.has(name)
+        )
+          next.set(name, bytes);
+      next.set(
+        "reference/source-info.json",
+        origin.files.get("reference/source-info.json"),
+      );
+      next.set(
+        "SKILL.md",
+        Buffer.from(
+          next
+            .get("SKILL.md")
+            .toString("utf8")
+            .replace(/^ {2}distribution:.*$/mu, '  distribution: "standalone"'),
+        ),
+      );
+      for (const [name, bytes] of next) {
+        const filename = path.join(staged, ...name.split("/"));
+        physicalDirectory(path.dirname(filename), true);
+        writeFileSync(filename, bytes, { mode: 0o600, flag: "wx" });
+      }
+      const expected = fileDigest(next);
+      if (
+        fileDigest(tree(staged)) !== expected ||
+        source().binding !== origin.binding
+      )
+        fail("SETUP_UPGRADE_SOURCE_CHANGED");
+      const receipt = {
+        schemaVersion: 1,
+        homeBinding: digest(realpathSync(home)),
+        root: skillRoot,
+        backup,
+        staged,
+        parent,
+        old: {
+          dev: lstatSync(skillRoot).dev,
+          ino: lstatSync(skillRoot).ino,
+          digest: fileDigest(origin.files),
+        },
+        next: {
+          dev: stagedIdentity.dev,
+          ino: stagedIdentity.ino,
+          digest: expected,
+        },
+        parentIdentity: { dev: parentIdentity.dev, ino: parentIdentity.ino },
+        lock: {
+          dev: lockIdentity.dev,
+          ino: lockIdentity.ino,
+          pid: process.pid,
+        },
+      };
+      const pending = path.join(stateRoot, ".transaction-" + randomUUID());
+      writeFileSync(pending, JSON.stringify(receipt) + "\n", {
+        mode: 0o600,
+        flag: "wx",
+      });
+      renameSync(pending, journal);
+      checkpoint("before-backup", { root: skillRoot, backup, staged, journal });
+      const currentParent = lstatSync(parent),
+        currentStage = lstatSync(staged);
+      if (
+        realpathSync(parent) !== parent ||
+        currentParent.dev !== parentIdentity.dev ||
+        currentParent.ino !== parentIdentity.ino ||
+        currentStage.dev !== stagedIdentity.dev ||
+        currentStage.ino !== stagedIdentity.ino ||
+        currentStage.isSymbolicLink() ||
+        source().binding !== origin.binding
+      )
+        fail("SETUP_UPGRADE_SOURCE_CHANGED");
+      renameSync(skillRoot, backup);
+      try {
+        checkpoint("after-backup", {
+          root: skillRoot,
+          backup,
+          staged,
+          journal,
+        });
+        renameSync(staged, skillRoot);
+        checkpoint("after-activation", {
+          root: skillRoot,
+          backup,
+          staged,
+          journal,
+        });
+        if (fileDigest(tree(skillRoot)) !== expected)
+          fail("SETUP_UPGRADE_VERIFY_FAILED");
+      } catch (error) {
+        if (!lstatSync(backup).isDirectory()) throw error;
+        const failed = path.join(
+          parent,
+          ".jiguang-skill-failed-" + randomUUID(),
+        );
+        try {
+          renameSync(skillRoot, failed);
+        } catch (e) {
+          if (e.code !== "ENOENT") throw e;
+        }
+        renameSync(backup, skillRoot);
+        throw error;
+      }
+      return {
+        backupDirectory: display(backup),
+        recoveryReceipt: display(journal),
+        recoveryProgram: display(
+          path.join(
+            path.dirname(path.dirname(runtimeFound.entry)),
+            "skills/jiguang-skill/scripts/runtime-upgrade.mjs",
+          ),
+        ),
+      };
+    } finally {
+      try {
+        const current = lstatSync(staged);
+        if (
+          current.dev === stagedIdentity.dev &&
+          current.ino === stagedIdentity.ino &&
+          !current.isSymbolicLink()
+        )
+          rmSync(staged, { recursive: true });
+      } catch {
+        /* 未知替换或已激活目录不删除。 */
+      }
+      // 已成功切换的旧目录保留，不能按名称猜测后自动清理。
+    }
+  }
+  function upgrade(approvalHash) {
+    const report = check();
+    if (report.state !== "needs-update") return report;
+    if (approvalHash !== report.approvalHash)
+      fail("SETUP_UPGRADE_APPROVAL_REQUIRED");
+    physicalDirectory(stateRoot, true, true);
+    const lock = path.join(stateRoot, ".upgrade.lock");
+    let fd;
+    try {
+      fd = openSync(lock, "wx", 0o600);
+    } catch {
+      fail("SETUP_UPGRADE_BUSY");
+    }
+    let identity;
+    let runtimeChanged = false;
+    try {
+      identity = fstatSync(fd);
+      if (presentRecovery(stateRoot)) fail("SETUP_UPGRADE_BUSY");
+      writeLockOwner(fd, JSON.stringify({ pid: process.pid }) + "\n");
+      const confirmed = check();
+      if (confirmed.approvalHash !== approvalHash)
+        fail("SETUP_UPGRADE_PLAN_CHANGED");
+      const origin = source(),
+        found = selected(),
+        target = report.plan.targetVersion;
+      let next;
+      if (found.route === "existing") {
+        runtimeChanged = true;
+        const execution = execute(
+          found.entry,
+          [
+            "upgrade",
+            "--version",
+            target,
+            "--channel",
+            report.plan.channel,
+            "--yes",
+            "--json",
+          ],
+          { ...environment, JIGUANG_NO_UPDATE_CHECK: "1" },
+          undefined,
+          240000,
+        );
+        let donePayload;
+        try {
+          donePayload = JSON.parse(execution.stdout);
+        } catch {
+          fail("SETUP_UPGRADE_GLOBAL_FAILED");
+        }
+        if (execution.status !== 0 || donePayload?.status !== "completed")
+          throw Object.assign(Error("SETUP_UPGRADE_GLOBAL_FAILED"), {
+            completedGroups: Number.isSafeInteger(
+              donePayload?.data?.completedGroups,
+            )
+              ? donePayload.data.completedGroups
+              : undefined,
+          });
+        const done = donePayload.data;
+        if (done?.state !== "updated") fail("SETUP_UPGRADE_VERIFY_FAILED");
+        runtimeChanged = true;
+        next = found;
+      } else {
+        next = prepare(target);
+        runtimeChanged = true;
+      }
+      const files = bundleFiles(next, target);
+      let activation = {};
+      if (origin.kind === "standalone")
+        activation = activateStandalone(files, origin, next, identity);
+      else if (found.route === "private") {
+        const result = execute(
+          next.entry,
+          ["skills", "install", "jiguang-skill", "--json"],
+          { ...environment, JIGUANG_NO_UPDATE_CHECK: "1" },
+        );
+        let payload;
+        try {
+          payload = JSON.parse(result.stdout);
+        } catch {
+          fail("SETUP_UPGRADE_ACTIVATION_FAILED");
+        }
+        if (
+          result.status !== 0 ||
+          payload.status !== "completed" ||
+          payload.data?.current !== target
+        )
+          fail("SETUP_UPGRADE_ACTIVATION_FAILED");
+      }
+      return {
+        state: "updated",
+        currentVersion: metadata.cliVersion,
+        targetVersion: target,
+        reloadRequired: true,
+        ...activation,
+        next: "reload-skill-before-next-task",
+        originalCommandExecuted: false,
+      };
+    } catch (error) {
+      return {
+        state: "failed",
+        code: /^SETUP_[A-Z_]+$/u.test(error.message)
+          ? error.message
+          : "SETUP_UPGRADE_FAILED",
+        runtimeChanged,
+        runtimeState: runtimeChanged ? "possibly-changed" : "unchanged",
+        ...(Number.isSafeInteger(error.completedGroups)
+          ? { completedGroups: error.completedGroups }
+          : {}),
+        recoveryReceipt: display(journal),
+        skillReloadRequired: runtimeChanged,
+        next: "inspect-installed-versions-before-retry",
+      };
+    } finally {
+      closeSync(fd);
+      try {
+        const current = lstatSync(lock);
+        if (
+          identity &&
+          current.dev === identity.dev &&
+          current.ino === identity.ino &&
+          !current.isSymbolicLink()
+        )
+          rmSync(lock);
+      } catch {
+        /* 仅释放自己的锁。 */
+      }
+    }
+  }
+  function defer(skipVersion) {
+    const report = check();
+    const target = report.plan?.targetVersion ?? report.latestVersion;
+    if (!target || (skipVersion !== undefined && skipVersion !== target))
+      fail("SETUP_UPGRADE_PLAN_CHANGED");
+    save({
+      ...saved(),
+      lastPromptAt: now(),
+      ...(skipVersion ? { skippedVersion: skipVersion } : {}),
+    });
+    return {
+      state: skipVersion ? "skipped" : "deferred",
+      targetVersion: target,
+    };
+  }
+  function notify() {
+    if (environment.JIGUANG_NO_UPDATE_CHECK === "1") return;
+    try {
+      const report = check({ automatic: true });
+      if (report.state !== "update-available") return;
+      const previous = saved(),
+        time = now();
+      if (
+        previous.skippedVersion === report.latestVersion ||
+        (previous.lastPromptAt <= time && time - previous.lastPromptAt < day)
+      )
+        return;
+      save({ ...previous, lastPromptAt: time });
+      process.stderr.write(
+        `jiguang-skill: UPDATE_AVAILABLE ${metadata.cliVersion} -> ${report.latestVersion}；可选择立即更新、稍后提醒或跳过此版本。通过 runtime.mjs upgrade --check 查看计划；应用市场安装请先更新原渠道。\n`,
+      );
+    } catch {
+      /* 检查失败不改变原业务结果，也不自动安装或登录。 */
+    }
+  }
+  return { check, upgrade, defer, notify };
+}
+
+/** 显式恢复使用新版运行时中的稳定入口，原 Skill 目录缺失时仍可执行。 */
+export function recoverSkillUpgrade(
+  receiptFile,
+  {
+    home = homedir(),
+    plainFile = readRuntimeFile,
+    physicalDirectory = runtimeDirectory,
+    checkpoint = () => {},
+  } = {},
+) {
+  const root = path.join(home, ".jiguang-cli", "state", "skill-updates");
+  const relative = path.relative(root, path.resolve(receiptFile));
+  if (!/^[a-f0-9]{64}[/\\]transaction\.json$/u.test(relative))
+    fail("SETUP_UPGRADE_RECOVERY_INVALID");
+  const directory = path.dirname(receiptFile);
+  physicalDirectory(directory);
+  const original = plainFile(receiptFile, 16384).toString("utf8"),
+    receipt = JSON.parse(original);
+  if (
+    receipt.schemaVersion !== 1 ||
+    receipt.homeBinding !== digest(realpathSync(home)) ||
+    !path.isAbsolute(receipt.root ?? "") ||
+    receipt.parent !== path.dirname(receipt.root) ||
+    path.dirname(receipt.backup ?? "") !== receipt.parent ||
+    path.dirname(receipt.staged ?? "") !== receipt.parent ||
+    !/^\.jiguang-skill-backup-[a-f0-9-]{36}$/u.test(
+      path.basename(receipt.backup),
+    ) ||
+    !/^\.jiguang-skill-update-[a-f0-9-]{36}$/u.test(
+      path.basename(receipt.staged),
+    ) ||
+    path.basename(directory) !== digest(receipt.root)
+  )
+    fail("SETUP_UPGRADE_RECOVERY_INVALID");
+  // 恢复声明先独占；新升级即使抢到短窗口中的空锁，也会看到声明并停止。
+  const claim = path.join(directory, ".recovery.lock"),
+    lock = path.join(directory, ".upgrade.lock");
+  let claimFd, claimIdentity, fd, identity;
+  try {
+    claimFd = openSync(claim, "wx", 0o600);
+  } catch {
+    fail("SETUP_UPGRADE_BUSY");
+  }
+  const release = (file, handle, owned) => {
+    if (handle !== undefined) closeSync(handle);
+    if (!owned) return;
+    try {
+      const current = lstatSync(file);
+      if (
+        !current.isSymbolicLink() &&
+        current.dev === owned.dev &&
+        current.ino === owned.ino
+      )
+        rmSync(file);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  };
+  try {
+    claimIdentity = fstatSync(claimFd);
+    writeFileSync(claimFd, JSON.stringify({ pid: process.pid }) + "\n");
+    let old;
+    try {
+      old = lstatSync(lock);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    if (old) {
+      let owner;
+      try {
+        owner = JSON.parse(plainFile(lock, 1024).toString("utf8"));
+      } catch {
+        fail("SETUP_UPGRADE_BUSY");
+      }
+      if (!Number.isInteger(owner.pid) || owner.pid < 1)
+        fail("SETUP_UPGRADE_BUSY");
+      try {
+        process.kill(owner.pid, 0);
+        fail("SETUP_UPGRADE_BUSY");
+      } catch (error) {
+        if (error.code !== "ESRCH") throw error;
+      }
+      if (
+        old.isSymbolicLink() ||
+        old.dev !== receipt.lock?.dev ||
+        old.ino !== receipt.lock?.ino ||
+        owner.pid !== receipt.lock.pid
+      )
+        fail("SETUP_UPGRADE_RECOVERY_CHANGED");
+      const still = lstatSync(lock);
+      if (still.dev !== old.dev || still.ino !== old.ino)
+        fail("SETUP_UPGRADE_RECOVERY_CHANGED");
+      rmSync(lock);
+    }
+    try {
+      fd = openSync(lock, "wx", 0o600);
+    } catch {
+      fail("SETUP_UPGRADE_BUSY");
+    }
+    identity = fstatSync(fd);
+    writeFileSync(fd, JSON.stringify({ pid: process.pid }) + "\n");
+    // 持有与升级相同的锁后重新核对所有恢复依据。
+    if (plainFile(receiptFile, 16384).toString("utf8") !== original)
+      fail("SETUP_UPGRADE_RECOVERY_CHANGED");
+    physicalDirectory(receipt.parent);
+    const parent = lstatSync(receipt.parent);
+    if (
+      parent.dev !== receipt.parentIdentity?.dev ||
+      parent.ino !== receipt.parentIdentity?.ino
+    )
+      fail("SETUP_UPGRADE_RECOVERY_CHANGED");
+    checkpoint("recovery-locked");
+    const matches = (directory, expected) => {
+      try {
+        const stat = lstatSync(directory);
+        return (
+          !stat.isSymbolicLink() &&
+          stat.dev === expected?.dev &&
+          stat.ino === expected?.ino &&
+          fileDigest(
+            readSkillTree(directory, { plainFile, physicalDirectory }),
+          ) === expected.digest
+        );
+      } catch (error) {
+        if (error.code === "ENOENT") return false;
+        throw error;
+      }
+    };
+    if (matches(receipt.root, receipt.old))
+      return { state: "restored", changed: false };
+    if (!matches(receipt.backup, receipt.old))
+      fail("SETUP_UPGRADE_RECOVERY_CHANGED");
+    let current;
+    try {
+      current = lstatSync(receipt.root);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    if (current) {
+      if (!matches(receipt.root, receipt.next))
+        fail("SETUP_UPGRADE_RECOVERY_CHANGED");
+      renameSync(
+        receipt.root,
+        path.join(
+          receipt.parent,
+          ".jiguang-skill-recovered-new-" + randomUUID(),
+        ),
+      );
+    }
+    renameSync(receipt.backup, receipt.root);
+    return { state: "restored", changed: true, reloadRequired: true };
+  } finally {
+    try {
+      release(lock, fd, identity);
+    } finally {
+      release(claim, claimFd, claimIdentity);
+    }
+  }
+}
+
+function presentRecovery(directory) {
+  try {
+    lstatSync(path.join(directory, ".recovery.lock"));
+    return true;
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+let direct = false;
+try {
+  direct =
+    Boolean(process.argv[1]) &&
+    pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url;
+} catch {
+  /* 被导入时不执行恢复。 */
+}
+if (direct) {
+  try {
+    if (process.argv.length !== 4 || process.argv[2] !== "--recover")
+      fail("SETUP_ARGUMENT_INVALID");
+    const report = recoverSkillUpgrade(path.resolve(process.argv[3]));
+    process.stdout.write(JSON.stringify(report) + "\n");
+  } catch (error) {
+    process.stdout.write(
+      JSON.stringify({
+        state: "failed",
+        code: /^SETUP_[A-Z_]+$/u.test(error.message)
+          ? error.message
+          : "SETUP_UPGRADE_RECOVERY_FAILED",
+      }) + "\n",
+    );
+    process.exitCode = 2;
+  }
+}
