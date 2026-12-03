@@ -31,8 +31,8 @@ jiguang-cli doctor --json
 
 ## 文件与发布来源
 
-根目录的 `SKILL.md`、`reference/`、`sub-skills/`、`scripts/` 共 **20 个文件**原样来自官方 npm 已发布包 **`@jiguang_organization/cli@0.1.2-beta.2`** 中的 `skills/jiguang-skill/`。根 README 独立维护介绍与导航；Skill 内容、内部相对结构及 `cli-managed` 来源元数据保持原样，不混拼其它独立或商店版本。
+根目录的 `SKILL.md`、`reference/`、`sub-skills/`、`scripts/` 共 **20 个文件**原样来自官方 npm 已发布包 **`@jiguang_organization/cli`** 中的 `skills/jiguang-skill/`。根 README 独立维护介绍与导航；Skill 内容、内部相对结构及 `cli-managed` 来源元数据保持原样，不混拼其它独立或商店版本。
 
-当前 `0.1.2-beta.2` 为预发布版本。运行时仍由 [CLI 官方 npm 包](https://www.npmjs.com/package/@jiguang_organization/cli)与 [JPush 产品包](https://www.npmjs.com/package/@jiguang_organization/product-jpush)提供，按同一配套版本安装，不包含内部产品实现源码。工具安装、登录和维护参见 [Jiguang CLI Skill](https://github.com/jiguang-ai/jiguang-cli)。
+发行状态以官方 npm 记录为准。运行时仍由 [CLI 官方 npm 包](https://www.npmjs.com/package/@jiguang_organization/cli)与 [JPush 产品包](https://www.npmjs.com/package/@jiguang_organization/product-jpush)提供，按同一配套版本安装，不包含内部产品实现源码。工具安装、登录和维护参见 [Jiguang CLI Skill](https://github.com/jiguang-ai/jiguang-cli)。
 
 软件为专有软件，条款以官方安装包内 `LICENSE.md` 为准；第三方组件保留各自许可。公开仓库不表示产品源码采用开源许可。反馈时仅提交版本、错误码和脱敏复现步骤，不提交凭据、真实日志或工程备份。
