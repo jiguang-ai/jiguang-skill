@@ -4,8 +4,8 @@
   "cliPackage": "@jiguang_organization/cli",
   "cliCommand": "jiguang-cli",
   "runtimeDirectory": ".jiguang-cli",
-  "cliVersion": "0.1.2-beta.2",
-  "productVersion": "0.1.2-beta.2",
+  "cliVersion": "0.1.2",
+  "productVersion": "0.1.2",
   "registry": "https://registry.npmjs.org/",
   "publicInstallEnabled": true
 }
