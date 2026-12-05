@@ -1,4 +1,4 @@
-# Jiguang Skill
+# 极光 Skill（Jiguang Skill）
 
 极光统一 AI 助手 Skill：按你的目标选择 JPush SDK 集成、工程与日志诊断、应用资产、消息统计、官方资料和单设备验证推送工作流。
 
