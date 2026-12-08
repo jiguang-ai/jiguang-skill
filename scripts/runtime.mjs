@@ -27,11 +27,14 @@ function packageAt(directory,name,version) {
   if(!physicalDirectory(path.dirname(directory)))return undefined;
   const manifestFile=path.join(directory,'package.json');
   if(!present(manifestFile))return undefined;
-  const manifest=JSON.parse(plainFile(manifestFile).toString('utf8'));
+  const manifestBytes=plainFile(manifestFile);
+  const manifest=JSON.parse(manifestBytes.toString('utf8'));
   if(manifest.name!==name||manifest.type!=='module'||manifest.version!==version)return undefined;
   const entry=path.join(directory,'dist',name==='@jiguang_organization/product-jpush'?'cli.js':'index.js');
-  plainFile(entry,2*1024*1024);
-  return {directory,entry};
+  const entryBytes=plainFile(entry,2*1024*1024);
+  const stat=lstatSync(entry);
+  const fingerprint=hash(json({entry,device:stat.dev,inode:stat.ino,modifiedAt:stat.mtimeMs,entryDigest:hash(entryBytes),manifestDigest:hash(manifestBytes)}));
+  return {directory,entry,fingerprint};
 }
 
 function installation(directory,metadata,home) {
@@ -46,7 +49,8 @@ function installation(directory,metadata,home) {
   for(const root of roots){
     const candidate=path.join(root,'@jiguang_organization/product-jpush');
     if(!present(candidate))continue;
-    return packageAt(candidate,'@jiguang_organization/product-jpush',metadata.productVersion)?{...cli}:undefined;
+    const product=packageAt(candidate,'@jiguang_organization/product-jpush',metadata.productVersion);
+    return product?{directory:cli.directory,entry:cli.entry,fingerprint:hash(json([cli.fingerprint,product.fingerprint]))}:undefined;
   }
   return undefined;
 }
@@ -98,6 +102,24 @@ function npmIdentity(filename){
   return {version:parsed.version,digest:hash(json({entry:hash(entry),manifest:hash(manifest)}))};
 }
 
+/** 只复用已知无业务写入的调用。诊断本身始终报告当前健康状态。 */
+function reuseHealth(args) {
+  if (args[0] === 'schema' || args[0] === '--version') return true;
+  if (args[0] !== 'jpush') return false;
+  return ['apps list','apps get','stats get','docs read','docs search','knowledge status','knowledge search'].includes(args.slice(1,3).join(' '));
+}
+
+function skipUpdateReminder(args) {
+  if (args.includes('--confirm') || args.includes('--offline')) return true;
+  const [command,action,leaf]=args;
+  if (command==='auth' && action==='login' && ['complete','status'].includes(leaf)) return true;
+  if (command==='skills' && action==='trace') return true;
+  if (command!=='jpush') return false;
+  if (['push','doctor','project','integration'].includes(action) || (action==='knowledge' && leaf==='status')) return true;
+  return action==='knowledge' && leaf==='search'
+    && args.some((word,index)=>word==='--mode=local'||word==='--mode'&&args[index+1]==='local');
+}
+
 function capture(entry,args,environment,cwd,timeout=120000) {
   const child=spawnSync(process.execPath,[entry,...args],{encoding:'utf8',env:environment,cwd,shell:false,timeout,maxBuffer:2*1024*1024,stdio:['ignore','pipe','pipe']});
   return {status:child.status,stdout:child.stdout??''};
@@ -112,6 +134,8 @@ export function runtime(options={}) {
   const root=path.join(home,metadata.runtimeDirectory,'data','skill-runtime');
   const identity=`${metadata.cliVersion}-${process.platform}-${process.arch}`;
   const destination=path.join(root,identity);
+  const healthFile=path.join(root,'.runtime-health.json');
+  const sourceFile=options.sourceFile??fileURLToPath(new URL('../reference/source-info.json',import.meta.url));
   function userProductConflict(){
     const directory=path.join(home,'.jiguang-cli','data','products','node_modules','@jiguang_organization','product-jpush');
     if(!present(directory))return false;
@@ -120,10 +144,15 @@ export function runtime(options={}) {
   const profiles=new Map(),buildTargets=new Map();
   const environmentOf=entry=>profiles.get(entry);
   const boundEnvironment=entry=>({...environment,JIGUANG_CLI_ENVIRONMENT:environmentOf(entry)});
-  function selected(){
+  function selected(warm=false){
+    function verify(found,route){
+      const {fingerprint,...installed}=found;
+      const warnings=doctor(found.entry,warm?fingerprint:undefined);
+      return {...installed,route,buildTarget:buildTargets.get(found.entry),environment:environmentOf(found.entry),warnings};
+    }
     if(userProductConflict())fail('SETUP_PRODUCT_CONFLICT');
     for(const directory of candidates()){
-      try{const found=installation(directory,metadata,home);if(found){doctor(found.entry);return {...found,route:'existing',buildTarget:buildTargets.get(found.entry),environment:environmentOf(found.entry)};}}catch(error){if(/^SETUP_ENVIRONMENT_/u.test(error.message))throw error; /* 不执行不安全或不兼容的现有命令。 */ }
+      try{const found=installation(directory,metadata,home);if(found)return verify(found,'existing');}catch(error){if(/^SETUP_ENVIRONMENT_/u.test(error.message))throw error; /* 不执行不安全或不兼容的现有命令。 */ }
     }
     if(!present(destination))return undefined;
     if(!physicalDirectory(destination))return undefined;
@@ -131,16 +160,15 @@ export function runtime(options={}) {
     if(receipt.schemaVersion!==1||receipt.cliVersion!==metadata.cliVersion||receipt.productVersion!==metadata.productVersion||receipt.platform!==process.platform||receipt.arch!==process.arch)fail('SETUP_RECEIPT_INVALID');
     const found=installation(path.join(destination,'node_modules',metadata.cliPackage),metadata,home);
     if(!found)fail('SETUP_RUNTIME_INVALID');
-    doctor(found.entry);
-    return {...found,route:'private',buildTarget:buildTargets.get(found.entry),environment:environmentOf(found.entry)};
+    return verify(found,'private');
   }
-  function inspect(bundleDirectory){
+  function inspect(bundleDirectory,includeWarnings=false){
     const match=/^v(\d+)\.(\d+)\.(\d+)$/u.exec(process.version);
     if(!match||Number(match[1])<20||Number(match[1])===20&&Number(match[2])<19)fail('SETUP_NODE_UNSUPPORTED');
     physicalDirectory(home);
     if(userProductConflict())return {state:'blocked',code:'SETUP_PRODUCT_CONFLICT',next:'review-existing-product-before-install'};
     const found=selected();
-    if(found)return {state:'ready',route:found.route,cliVersion:metadata.cliVersion,productVersion:metadata.productVersion,buildTarget:found.buildTarget,environment:found.environment,login:'not-checked'};
+    if(found)return {state:'ready',route:found.route,cliVersion:metadata.cliVersion,productVersion:metadata.productVersion,buildTarget:found.buildTarget,environment:found.environment,login:'not-checked',...(includeWarnings?{warnings:found.warnings}:{})};
     if(present(destination))fail('SETUP_RUNTIME_INVALID');
     const npm=resolveNpm(),npmState=npmIdentity(npm);
     const bundle=bundleDirectory?releaseBundle(bundleDirectory,metadata):undefined;
@@ -148,20 +176,50 @@ export function runtime(options={}) {
     const plan={schemaVersion:1,buildTarget:bundle?.buildTarget??metadata.buildTarget,action:'install-private-runtime',cliVersion:metadata.cliVersion,productVersion:metadata.productVersion,platform:process.platform,arch:process.arch,node:process.version,npmVersion:npmState.version,npmDigest:npmState.digest,source:bundle?'local-release':'public-npm',...(bundle?{bundleDigest:bundle.manifestDigest,packages:bundle.files.map(({name,version,sha256})=>({name,version,sha256}))}:{registry:metadata.registry,packages:[metadata.cliPackage,'@jiguang_organization/product-jpush'].map((name,index)=>({name,version:index===0?metadata.cliVersion:metadata.productVersion}))}),target:'user-private-runtime',targetBinding:hash(json({home,device:lstatSync(home).dev,inode:lstatSync(home).ino})),lifecycleScripts:false,globalChanges:false,login:false};
     return {state:'needs-install',plan,approvalHash:hash(json(plan))};
   }
-  function doctor(entry){
+  function healthKey(fingerprint,profile){
+    if(!fingerprint)return undefined;
+    try{
+      const owner=lstatSync(home);
+      return hash(json({fingerprint,profile,home,device:owner.dev,inode:owner.ino,node:process.version,executable:realpathSync(process.execPath),cli:metadata.cliVersion,product:metadata.productVersion}));
+    }catch{return undefined;}
+  }
+  function recentHealth(key){
+    if(!key)return false;
+    try{
+      if(!physicalDirectory(root,false,true))return false;
+      const cache=JSON.parse(plainFile(healthFile,512).toString('utf8'));
+      const now=Date.now();
+      return cache.schemaVersion===1&&cache.key===key&&Number.isSafeInteger(cache.at)&&cache.at<=now&&now-cache.at<60_000;
+    }catch{return false;}
+  }
+  function rememberHealth(key){
+    if(!key)return;
+    let temporary;
+    try{
+      physicalDirectory(root,true,true);
+      temporary=path.join(root,`.health-${randomUUID()}.tmp`);
+      writeFileSync(temporary,json({schemaVersion:1,key,at:Date.now()}),{mode:0o600,flag:'wx'});
+      renameSync(temporary,healthFile);
+    }catch{ /* 缓存不可写时，下次继续完整检查。 */ }
+    finally{if(temporary)try{rmSync(temporary,{force:true});}catch{ /* 保留不可处理文件，不能影响业务。 */ }}
+  }
+  function doctor(entry,fingerprint){
     const info=execute(entry,['config','show','--json'],environment);
     let profile;try{profile=JSON.parse(info.stdout).data;}catch{fail('SETUP_ENVIRONMENT_UNVERIFIED');}
     if(info.status!==0||!profile||profile.configurationError||!(profile.environment==='pro'||profile.buildTarget==='debug'&&profile.profileSource==='external'&&profile.profileVerified===true)||!['release','debug','development'].includes(profile.buildTarget))fail('SETUP_ENVIRONMENT_MISMATCH');
     profiles.set(entry,profile.environment);buildTargets.set(entry,profile.buildTarget);
+    const key=healthKey(fingerprint,profile);
+    if(recentHealth(key))return [];
     const result=execute(entry,['doctor','--json'],boundEnvironment(entry));
     let payload;try{payload=JSON.parse(result.stdout);}catch{fail('SETUP_VERIFY_FAILED');}
     const checks=payload.data?.checks;
     if(![0,2,3].includes(result.status)||!Array.isArray(checks)||!checks.some(check=>check.id==='product:jpush'&&check.state==='passed')||checks.some(check=>['node','product:jpush'].includes(check.id)&&check.state==='failed'))fail('SETUP_VERIFY_FAILED');
+    rememberHealth(key);
     return checks.filter(check=>!check.id.startsWith('skill:')&&!check.id.startsWith('agent:')&&check.state!=='passed').map(({id,state,code})=>({id,state,code}));
   }
   function install(approvalHash,bundleDirectory){
-    const report=inspect(bundleDirectory);
-    if(report.state==='ready')return {...report,changed:false,warnings:doctor(selected().entry)};
+    const report=inspect(bundleDirectory,true);
+    if(report.state==='ready')return {...report,changed:false};
     if(report.state!=='needs-install')return report;
     if(typeof approvalHash!=='string'||approvalHash!==report.approvalHash)fail('SETUP_APPROVAL_REQUIRED');
     const bundle=bundleDirectory?releaseBundle(bundleDirectory,metadata):undefined;
@@ -212,7 +270,7 @@ export function runtime(options={}) {
     }
   }
   function coordinate(entry,agentOverride){
-    const filename=options.sourceFile??fileURLToPath(new URL('../reference/source-info.json',import.meta.url));
+    const filename=sourceFile;
     if(!present(filename))return {state:'not-required'};
     try{
       const descriptor=JSON.parse(plainFile(filename).toString('utf8'));
@@ -235,9 +293,9 @@ export function runtime(options={}) {
   }});
   function run(args,agent){
     if(!Array.isArray(args)||args.length===0||args.some(arg=>typeof arg!=='string'||arg.includes('\0')))fail('SETUP_ARGUMENT_INVALID');
-    const found=selected();if(!found)fail('SETUP_NOT_READY');
     const inspection=['config','doctor','cache','storage','schema','--version','--help','-h'].includes(args[0])||args.includes('--help')||args.includes('-h')||args[0]==='auth'&&args[1]==='login'&&args[2]==='status'||args[0]==='skills'&&args[1]==='sources';
-    if(!inspection && !(args[0]==='auth'&&args[1]==='login'&&['complete','status'].includes(args[2])) && !(args[0]==='skills'&&args[1]==='trace') && !args.includes('--confirm'))updater.notify();
+    const found=selected(reuseHealth(args)&&(inspection||!present(sourceFile)));if(!found)fail('SETUP_NOT_READY');
+    if(!inspection&&!skipUpdateReminder(args))updater.notify(found);
     const source=inspection?{state:'not-required'}:coordinate(found.entry,agent);
     if(source.state==='manual-required')process.stderr.write('jiguang-skill: '+(/^SKILL_SOURCE_[A-Z_]+$/u.test(source.code)?source.code:'SKILL_SOURCE_FAILED')+'\n');
     if(source.restartRequired)process.stderr.write('jiguang-skill: SKILL_SOURCE_RELOAD_REQUIRED\n');
