@@ -14,6 +14,7 @@
 | CLI 命令路径 | 契约必填字段 | 位置 / effect |
 | --- | --- | --- |
 | `jpush push send` | `app, rid / confirm=true: previewId, confirm` | remote / write |
+| `jpush push receipt` | `previewId` | local / read |
 | `jpush docs read` | `url` | remote / read |
 | `jpush docs search` | `query` | remote / read |
 | `jpush knowledge search` | `无` | remote / read |

@@ -243,10 +243,10 @@ export function createSkillUpgrade({
     save({ ...previous, checkedAt: time, check });
     return check;
   }
-  function check({ automatic = false } = {}) {
+  function check({ automatic = false, verifiedRuntime } = {}) {
     if (!metadata.publicInstallEnabled)
       return { state: "blocked", code: "SETUP_PUBLIC_RUNTIME_UNAVAILABLE" };
-    const found = selected();
+    const found = (automatic ? verifiedRuntime : undefined) ?? selected();
     if (!found)
       return {
         state: "needs-install",
@@ -668,10 +668,10 @@ export function createSkillUpgrade({
       targetVersion: target,
     };
   }
-  function notify() {
+  function notify(verifiedRuntime) {
     if (environment.JIGUANG_NO_UPDATE_CHECK === "1") return;
     try {
-      const report = check({ automatic: true });
+      const report = check({ automatic: true, verifiedRuntime });
       if (report.state !== "update-available") return;
       const previous = saved(),
         time = now();
