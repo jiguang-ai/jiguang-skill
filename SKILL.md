@@ -5,7 +5,7 @@ license: "Proprietary"
 metadata:
   build-target: "release"
   distribution: "cli-managed"
-  version: "0.1.2"
+  version: "0.1.3"
   keywords: "极光, Jiguang, JPush, SDK 集成, 推送诊断, 版本监控"
   aliases: "极光 Skill, JPush Skill"
   category: developer-tools
