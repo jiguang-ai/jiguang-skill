@@ -18,6 +18,7 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { pathToFileURL } from "node:url";
 import {
+  patchEligible, autoUpdateControl, updateHint, verifyReleasePackage,
   plainFile as readRuntimeFile,
   physicalDirectory as runtimeDirectory,
 } from "./runtime-files.mjs";
@@ -29,6 +30,53 @@ const fail = (code) => {
   throw Error(code);
 };
 const day = 86400000;
+const metadataReasons = new Set(["dns-not-found","dns-temporary","connection-refused","connection-reset","network-unreachable","connect-timeout","request-timeout","tls-certificate","tls-handshake","network-unknown","service-unavailable","invalid-json","invalid-encoding","invalid-shape","response-too-large","redirect-rejected","unexpected-status","unexpected-content-type","unexpected-content-encoding"]);
+function checkFailure(details, time) {
+  const reason = metadataReasons.has(details?.reason) ? details.reason : "network-unknown";
+  return {checkedAt:new Date(time).toISOString(),retryAt:time+60_000,requestFailure:{stage:"upgrade-metadata",reason}};
+}
+
+// 打包器和 npm 随包文档都使用 YAML 标量；仅识别 metadata 内唯一的简单版本字段。
+function matchesSkillVersion(text, expected) {
+  const header = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u.exec(text)?.[1] ?? "";
+  const block = /^metadata:\r?\n((?: {2}[^\r\n]*\r?\n?)*)/mu.exec(header)?.[1] ?? "";
+  const entries = [...block.matchAll(/^ {2}version:\s*([^\r\n]+)$/gmu)];
+  if (entries.length !== 1) return false;
+  const value = entries[0][1].trim();
+  return [expected,'"'+expected+'"',"'"+expected+"'"].includes(value);
+}
+
+function skillKind(files, expectedVersion) {
+  const text = files.get("SKILL.md")?.toString("utf8") ?? "";
+  if (
+    !/^name: jiguang-skill\s*$/mu.test(text) ||
+    !matchesSkillVersion(text,expectedVersion)
+  )
+    fail("SETUP_UPGRADE_SOURCE_INVALID");
+  const distribution = /^ {2}distribution: ["']?([a-z-]+)["']?\s*$/mu.exec(
+    text,
+  )?.[1];
+  const info = files.has("reference/source-info.json")
+    ? JSON.parse(files.get("reference/source-info.json").toString("utf8"))
+    : undefined;
+  if (
+    distribution !== "cli-managed" &&
+    (info?.schemaVersion !== 1 ||
+      info.skill !== "jiguang-skill" ||
+      info.distribution !== distribution)
+  )
+    fail("SETUP_UPGRADE_SOURCE_INVALID");
+  const kind =
+    distribution === "marketplace"
+      ? "marketplace"
+      : distribution === "standalone"
+        ? "standalone"
+        : distribution === "cli-managed"
+          ? "managed"
+          : "unknown";
+  if (kind === "unknown") fail("SETUP_UPGRADE_SOURCE_INVALID");
+  return kind;
+}
 
 export function readSkillTree(root, { plainFile, physicalDirectory }) {
   if (!physicalDirectory(root)) fail("SETUP_UPGRADE_SOURCE_INVALID");
@@ -102,35 +150,8 @@ export function createSkillUpgrade({
     JSON.parse(plainFile(filename, maximum).toString("utf8"));
   const tree = (root) => readSkillTree(root, { plainFile, physicalDirectory });
   function source() {
-    const files = tree(skillRoot),
-      text = files.get("SKILL.md")?.toString("utf8") ?? "";
-    if (
-      !/^name: jiguang-skill\s*$/mu.test(text) ||
-      !text.includes(`  version: "${metadata.cliVersion}"`)
-    )
-      fail("SETUP_UPGRADE_SOURCE_INVALID");
-    const distribution = /^ {2}distribution: ["']?([a-z-]+)["']?\s*$/mu.exec(
-      text,
-    )?.[1];
-    const info = files.has("reference/source-info.json")
-      ? JSON.parse(files.get("reference/source-info.json").toString("utf8"))
-      : undefined;
-    if (
-      distribution !== "cli-managed" &&
-      (info?.schemaVersion !== 1 ||
-        info.skill !== "jiguang-skill" ||
-        info.distribution !== distribution)
-    )
-      fail("SETUP_UPGRADE_SOURCE_INVALID");
-    const kind =
-      distribution === "marketplace"
-        ? "marketplace"
-        : distribution === "standalone"
-          ? "standalone"
-          : distribution === "cli-managed"
-            ? "managed"
-            : "unknown";
-    if (kind === "unknown") fail("SETUP_UPGRADE_SOURCE_INVALID");
+    const files = tree(skillRoot);
+    const kind = skillKind(files,metadata.cliVersion);
     const identity = lstatSync(skillRoot);
     let writable = true;
     try {
@@ -200,10 +221,9 @@ export function createSkillUpgrade({
     }
     if (
       result.status !== 0 ||
-      payload.status !== "completed" ||
+      payload?.status !== "completed" ||
       payload.command !== "upgrade"
-    )
-      fail("SETUP_UPGRADE_CHECK_FAILED");
+    ) throw Object.assign(Error("SETUP_UPGRADE_CHECK_FAILED"),checkFailure(payload?.data?.requestFailure,now()));
     return payload.data;
   }
   function latest(found, automatic) {
@@ -212,7 +232,7 @@ export function createSkillUpgrade({
     if (
       automatic &&
       previous.checkedAt <= time &&
-      time - previous.checkedAt < day
+      time - previous.checkedAt < (previous.check ? day : 60_000)
     )
       return previous.check;
     let result;
@@ -223,8 +243,9 @@ export function createSkillUpgrade({
         automatic ? 1200 : 15000,
       );
     } catch (error) {
-      if (!automatic) throw error;
-      save({ ...previous, checkedAt: time, check: null });
+      const diagnostic = checkFailure(error.requestFailure,time);
+      if (!automatic) throw Object.assign(error,diagnostic);
+      save({ ...previous, checkedAt: time, check: null, requestFailure:diagnostic.requestFailure });
       return undefined;
     }
     if (
@@ -254,8 +275,10 @@ export function createSkillUpgrade({
         next: "check-and-install-runtime-first",
       };
     const update = latest(found, automatic);
-    if (!update)
-      return { state: "check-unavailable", code: "SETUP_UPGRADE_CHECK_FAILED" };
+    if (!update) {
+      const previous = saved();
+      return {state:"check-unavailable",code:"SETUP_UPGRADE_CHECK_FAILED",...checkFailure(previous.requestFailure,Number.isSafeInteger(previous.checkedAt) ? previous.checkedAt : now())};
+    }
     if (update.status !== "update_available")
       return {
         state: "up-to-date",
@@ -374,7 +397,7 @@ export function createSkillUpgrade({
       info.productVersion !== target ||
       info.buildTarget !== "release" ||
       !info.publicInstallEnabled ||
-      !text.includes(`  version: "${target}"`) ||
+      !matchesSkillVersion(text,target) ||
       !files.has("scripts/runtime.mjs") ||
       !files.has("scripts/runtime-upgrade.mjs") ||
       !files.has("scripts/runtime-files.mjs")
@@ -394,27 +417,54 @@ export function createSkillUpgrade({
       parentIdentity = lstatSync(parent);
     try {
       const next = new Map(files);
-      for (const [name, bytes] of origin.files)
-        if (
-          (name.startsWith("assets/") ||
-            name.startsWith("agents/") ||
-            name === "LICENSE.md") &&
-          !next.has(name)
-        )
-          next.set(name, bytes);
-      next.set(
-        "reference/source-info.json",
-        origin.files.get("reference/source-info.json"),
-      );
-      next.set(
-        "SKILL.md",
-        Buffer.from(
-          next
-            .get("SKILL.md")
-            .toString("utf8")
-            .replace(/^ {2}distribution:.*$/mu, '  distribution: "standalone"'),
-        ),
-      );
+      const packageRoot = path.dirname(path.dirname(runtimeFound.entry));
+      const resources = path.join(packageRoot, "standalone");
+      if (physicalDirectory(resources)) {
+        const overlay = tree(resources);
+        const required = ["SKILL.md","README.md","LICENSE.md","reference/package-info.json","reference/source-info.json"];
+        if (overlay.size !== required.length || required.some(name => !overlay.has(name)))
+          fail("SETUP_UPGRADE_VERIFY_FAILED");
+        for (const [name, bytes] of overlay) next.set(name, bytes);
+        const target = JSON.parse(files.get("reference/runtime-packages.json")).cliVersion;
+        const info = JSON.parse(overlay.get("reference/package-info.json"));
+        if (skillKind(next,target) !== "standalone" ||
+            [info.skillVersion,info.cliVersion,info.productVersion].some(version => version !== target))
+          fail("SETUP_UPGRADE_VERIFY_FAILED");
+        const descriptor = JSON.parse(next.get("reference/source-info.json"));
+        const members = [...next].filter(([name]) => name !== "reference/source-info.json");
+        if (!descriptor.files || Object.keys(descriptor.files).length !== members.length ||
+            members.some(([name, bytes]) => descriptor.files[name] !== createHash("sha256").update(bytes).digest("hex")))
+          fail("SETUP_UPGRADE_VERIFY_FAILED");
+      } else {
+        // 历史最简安装可从内嵌文件重建；完整独立安装必须保留其分发成员。
+        if (origin.files.has("README.md") || origin.files.has("reference/package-info.json"))
+          fail("SETUP_UPGRADE_VERIFY_FAILED");
+        for (const [name, bytes] of origin.files)
+          if (
+            (name.startsWith("assets/") ||
+              name.startsWith("agents/") ||
+              name === "LICENSE.md") &&
+            !next.has(name)
+          )
+            next.set(name, bytes);
+        next.set(
+          "reference/source-info.json",
+          origin.files.get("reference/source-info.json"),
+        );
+        next.set(
+          "SKILL.md",
+          Buffer.from(
+            next
+              .get("SKILL.md")
+              .toString("utf8")
+              .replace(/^ {2}distribution:.*$/mu, '  distribution: "standalone"'),
+          ),
+        );
+        const descriptor = JSON.parse(next.get("reference/source-info.json"));
+        descriptor.files = Object.fromEntries([...next].filter(([name]) => name !== "reference/source-info.json")
+          .map(([name,bytes]) => [name,createHash("sha256").update(bytes).digest("hex")]));
+        next.set("reference/source-info.json",Buffer.from(JSON.stringify(descriptor)));
+      }
       for (const [name, bytes] of next) {
         const filename = path.join(staged, ...name.split("/"));
         physicalDirectory(path.dirname(filename), true);
@@ -525,7 +575,18 @@ export function createSkillUpgrade({
       // 已成功切换的旧目录保留，不能按名称猜测后自动清理。
     }
   }
-  function upgrade(approvalHash) {
+  function verifyManagedSkill(found) {
+    if (skillRoot !== path.join(home,".jiguang-cli","skills","jiguang-skill",metadata.cliVersion))
+      fail("SETUP_UPGRADE_SOURCE_INVALID");
+    const response = execute(found.entry,["skills","show","jiguang-skill","--json"],
+      {...environment,JIGUANG_NO_UPDATE_CHECK:"1"});
+    let result;
+    try { result = JSON.parse(response.stdout); } catch { fail("SETUP_UPGRADE_LOCAL_CHANGES"); }
+    const expected = createHash("sha256").update("npm:"+metadata.cliPackage+"@"+metadata.cliVersion).digest("hex");
+    if (response.status !== 0 || result.command !== "skills-show" || result.status !== "completed" ||
+        result.data?.current !== metadata.cliVersion || result.data?.sourceDigest !== expected) fail("SETUP_UPGRADE_LOCAL_CHANGES");
+  }
+  function upgrade(approvalHash, automaticLease) {
     const report = check();
     if (report.state !== "needs-update") return report;
     if (approvalHash !== report.approvalHash)
@@ -550,12 +611,29 @@ export function createSkillUpgrade({
       const origin = source(),
         found = selected(),
         target = report.plan.targetVersion;
+      if (automaticLease) {
+        if (!automaticLease.active() || !patchEligible(metadata.cliVersion,target,report.plan.channel))
+          fail("SETUP_UPGRADE_PLAN_CHANGED");
+        if (origin.kind === "managed") verifyManagedSkill(found);
+        if (found.route === "private") {
+          if (found.installSource !== "public-npm") fail("SETUP_UPGRADE_SOURCE_INVALID");
+          verifyReleasePackage(found.directory);
+          verifyReleasePackage(found.productDirectory);
+        }
+        if (origin.kind === "standalone") {
+          const baseline = JSON.parse(origin.files.get("reference/source-info.json")).files;
+          const files = [...origin.files].filter(([name]) => name !== "reference/source-info.json");
+          if (!baseline || Object.keys(baseline).length !== files.length || files.some(([name,bytes]) =>
+            createHash("sha256").update(bytes).digest("hex") !== baseline[name])) fail("SETUP_UPGRADE_LOCAL_CHANGES");
+        }
+      }
+      automaticLease?.applying({current:metadata.cliVersion,target,plan:report.plan});
       let next;
       if (found.route === "existing") {
         runtimeChanged = true;
         const execution = execute(
           found.entry,
-          [
+          automaticLease ? ["auto-update","run","--plan",digest(report.plan.hostPlan),"--json"] : [
             "upgrade",
             "--version",
             target,
@@ -595,6 +673,7 @@ export function createSkillUpgrade({
       if (origin.kind === "standalone")
         activation = activateStandalone(files, origin, next, identity);
       else if (found.route === "private") {
+        if (automaticLease) verifyManagedSkill(found);
         const result = execute(
           next.entry,
           ["skills", "install", "jiguang-skill", "--json"],
@@ -608,7 +687,7 @@ export function createSkillUpgrade({
         }
         if (
           result.status !== 0 ||
-          payload.status !== "completed" ||
+          payload?.status !== "completed" ||
           payload.data?.current !== target
         )
           fail("SETUP_UPGRADE_ACTIVATION_FAILED");
@@ -628,6 +707,7 @@ export function createSkillUpgrade({
         code: /^SETUP_[A-Z_]+$/u.test(error.message)
           ? error.message
           : "SETUP_UPGRADE_FAILED",
+        ...(error.message === "SETUP_UPGRADE_CHECK_FAILED" ? checkFailure(error.requestFailure,now()) : {}),
         runtimeChanged,
         runtimeState: runtimeChanged ? "possibly-changed" : "unchanged",
         ...(Number.isSafeInteger(error.completedGroups)
@@ -688,7 +768,44 @@ export function createSkillUpgrade({
       /* 检查失败不改变原业务结果，也不自动安装或登录。 */
     }
   }
-  return { check, upgrade, defer, notify };
+  function autoUpdate(action, automatic = false, found) {
+    const control = autoUpdateControl(home,skillRoot);
+    if (action === "enable" || action === "disable") return control.set(action === "enable");
+    const status = control.status();
+    if (action === "status") return status;
+    if (action !== "run") fail("SETUP_ARGUMENT_INVALID");
+    if (!status.enabled) return {state:"disabled"};
+    if (automatic && environment.JIGUANG_NO_UPDATE_CHECK === "1") return {state:"skipped"};
+    const lease = control.claim(status.revision);
+    if (!lease) return {state:"busy",reason:"SETUP_UPGRADE_BUSY"};
+    const record = result => {
+      const hint = updateHint(result.reason);
+      if (hint) result = {...result,hint};
+      control.record({...result,revision:status.revision,current:metadata.cliVersion,at:now()});
+      return result;
+    };
+    try {
+      if (!lease.active()) return {state:"disabled"};
+      const last = control.status().lastRun;
+      if (last?.state === "paused" && last.revision === status.revision) return last;
+      if (automatic && last?.state === "retry-later" && now() < (last.retryAt ?? last.at+60_000)) return last;
+      const available = check({automatic,verifiedRuntime:found});
+      if (available.state === "check-unavailable") return record({...available,state:"retry-later",reason:available.code});
+      if (!["needs-update","update-available"].includes(available.state)) return record(available);
+      const target = available.plan?.targetVersion ?? available.latestVersion;
+      if (!patchEligible(metadata.cliVersion,target,available.plan?.channel ?? available.channel))
+        return record({state:"manual-required",reason:"SETUP_STABLE_PATCH_ONLY",target});
+      const plan = automatic ? check() : available;
+      if (plan.state !== "needs-update") return record(plan);
+      if (plan.plan.targetVersion !== target || plan.skipped || automatic && saved().lastPromptAt > now()-day) return record({state:"skipped",target});
+      const result = upgrade(plan.approvalHash,lease);
+      if (result.state !== "failed") return record(result);
+      return record({...result,state:!result.runtimeChanged && result.code === "SETUP_UPGRADE_CHECK_FAILED" ? "retry-later" : "paused",reason:result.code});
+    } catch (error) {
+      return record({...(error.message === "SETUP_UPGRADE_CHECK_FAILED" ? checkFailure(error.requestFailure,now()) : {}),state:error.message === "SETUP_UPGRADE_CHECK_FAILED" ? "retry-later" : "paused",reason:/^SETUP_[A-Z_]+$/u.test(error.message)?error.message:"SETUP_UPGRADE_FAILED"});
+    } finally {lease.close();}
+  }
+  return { check, upgrade, defer, notify, autoUpdate };
 }
 
 /** 显式恢复使用新版运行时中的稳定入口，原 Skill 目录缺失时仍可执行。 */

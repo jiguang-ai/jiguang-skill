@@ -50,7 +50,7 @@ function installation(directory,metadata,home) {
     const candidate=path.join(root,'@jiguang_organization/product-jpush');
     if(!present(candidate))continue;
     const product=packageAt(candidate,'@jiguang_organization/product-jpush',metadata.productVersion);
-    return product?{directory:cli.directory,entry:cli.entry,fingerprint:hash(json([cli.fingerprint,product.fingerprint]))}:undefined;
+    return product?{directory:cli.directory,productDirectory:product.directory,entry:cli.entry,fingerprint:hash(json([cli.fingerprint,product.fingerprint]))}:undefined;
   }
   return undefined;
 }
@@ -160,7 +160,7 @@ export function runtime(options={}) {
     if(receipt.schemaVersion!==1||receipt.cliVersion!==metadata.cliVersion||receipt.productVersion!==metadata.productVersion||receipt.platform!==process.platform||receipt.arch!==process.arch)fail('SETUP_RECEIPT_INVALID');
     const found=installation(path.join(destination,'node_modules',metadata.cliPackage),metadata,home);
     if(!found)fail('SETUP_RUNTIME_INVALID');
-    return verify(found,'private');
+    return {...verify(found,'private'),installSource:receipt.source};
   }
   function inspect(bundleDirectory,includeWarnings=false){
     const match=/^v(\d+)\.(\d+)\.(\d+)$/u.exec(process.version);
@@ -293,9 +293,9 @@ export function runtime(options={}) {
   }});
   function run(args,agent){
     if(!Array.isArray(args)||args.length===0||args.some(arg=>typeof arg!=='string'||arg.includes('\0')))fail('SETUP_ARGUMENT_INVALID');
-    const inspection=['config','doctor','cache','storage','schema','--version','--help','-h'].includes(args[0])||args.includes('--help')||args.includes('-h')||args[0]==='auth'&&args[1]==='login'&&args[2]==='status'||args[0]==='skills'&&args[1]==='sources';
+    const inspection=['config','doctor','cache','storage','schema','auto-update','upgrade','--version','--help','-h'].includes(args[0])||args.includes('--help')||args.includes('-h')||args[0]==='auth'&&args[1]==='login'&&args[2]==='status'||args[0]==='skills'&&args[1]==='sources';
     const found=selected(reuseHealth(args)&&(inspection||!present(sourceFile)));if(!found)fail('SETUP_NOT_READY');
-    if(!inspection&&!skipUpdateReminder(args))updater.notify(found);
+
     const source=inspection?{state:'not-required'}:coordinate(found.entry,agent);
     if(source.state==='manual-required')process.stderr.write('jiguang-skill: '+(/^SKILL_SOURCE_[A-Z_]+$/u.test(source.code)?source.code:'SKILL_SOURCE_FAILED')+'\n');
     if(source.restartRequired)process.stderr.write('jiguang-skill: SKILL_SOURCE_RELOAD_REQUIRED\n');
@@ -305,19 +305,31 @@ export function runtime(options={}) {
       process.on('SIGINT',interrupt);process.on('SIGTERM',terminate);
       const finish=code=>{process.removeListener('SIGINT',interrupt);process.removeListener('SIGTERM',terminate);resolve(code);};
       child.once('error',()=>finish(1));
-      child.once('exit',(code,signal)=>finish(typeof code==='number'?code:signal==='SIGINT'?130:signal==='SIGTERM'?143:1));
+      child.once('exit',(code,signal)=>{
+        if(code===0&&args[0]==='jpush'&&!inspection&&!skipUpdateReminder(args)&&environment.JIGUANG_NO_UPDATE_CHECK!=='1'){
+          try {const result=updater.autoUpdate('run',true,found);if(result.state==='updated')process.stderr.write('jiguang-skill: 已更新，请在下次调用前重新加载 Skill。\n');}
+          catch { /* 自动更新失败保留业务退出状态。 */ }
+        }
+        finish(typeof code==='number'?code:signal==='SIGINT'?130:signal==='SIGTERM'?143:1);
+      });
     });
   }
 
-  return {check:inspect,install,run,upgradeCheck:updater.check,upgrade:updater.upgrade,deferUpgrade:updater.defer,locate:selected};
+  return {check:inspect,install,run,autoUpdate:updater.autoUpdate,upgradeCheck:updater.check,upgrade:updater.upgrade,deferUpgrade:updater.defer,locate:selected};
 }
 
-function main(argv){
-  const action=argv[0],service=runtime();
+export function main(argv,service=runtime()){
+  const action=argv[0];
   if(action==='run'){
     if(argv[1]==='--')return service.run(argv.slice(2));
     if(argv[1]==='--agent'&&argv[2]&&argv[3]==='--')return service.run(argv.slice(4),argv[2]);
     fail('SETUP_ARGUMENT_INVALID');
+  }
+  if(action==='auto-update'){
+    if(argv.length!==2||!['enable','disable','run','status'].includes(argv[1]))fail('SETUP_ARGUMENT_INVALID');
+    const result=service.autoUpdate(argv[1]);
+    process.stdout.write(json({schemaVersion:1,command:'skill-auto-update',...result}));
+    return ['paused','busy','check-unavailable','blocked','retry-later'].includes(result.state)?2:0;
   }
   if(action==='upgrade'){
     let report;
