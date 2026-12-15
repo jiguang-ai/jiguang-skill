@@ -31,7 +31,11 @@ const fail = (code) => {
 };
 const day = 86400000;
 const metadataReasons = new Set(["dns-not-found","dns-temporary","connection-refused","connection-reset","network-unreachable","connect-timeout","request-timeout","tls-certificate","tls-handshake","network-unknown","service-unavailable","invalid-json","invalid-encoding","invalid-shape","response-too-large","redirect-rejected","unexpected-status","unexpected-content-type","unexpected-content-encoding"]);
+const localProbeReasons = new Set(["process-timeout","process-start-failed","process-exited","invalid-result"]);
 function checkFailure(details, time) {
+  if(details?.stage==="local-version-check" && localProbeReasons.has(details.reason))
+    return {checkedAt:new Date(time).toISOString(),retryAt:time+60_000,requestFailure:{stage:"local-version-check",reason:details.reason}};
+
   const reason = metadataReasons.has(details?.reason) ? details.reason : "network-unknown";
   return {checkedAt:new Date(time).toISOString(),retryAt:time+60_000,requestFailure:{stage:"upgrade-metadata",reason}};
 }
@@ -130,6 +134,7 @@ export function createSkillUpgrade({
   physicalDirectory,
   now = Date.now,
   checkpoint = () => {},
+  retryLocalCheck, activity, updateControl, activeHost, currentWrapper = () => true,
   writeLockOwner = writeFileSync,
 }) {
   skillRoot = path.resolve(skillRoot);
@@ -206,31 +211,39 @@ export function createSkillUpgrade({
     }
   }
   function cliResult(found, args, timeout = 15000) {
+    const probe = args.length===3 && args[0]==="upgrade" && args[1]==="--check" && args[2]==="--json";
+    function localFailure(reason){
+      throw Object.assign(Error("SETUP_UPGRADE_CHECK_FAILED"),checkFailure({stage:"local-version-check",reason},now()));
+    }
     const result = execute(
       found.entry,
       args,
-      { ...environment, JIGUANG_NO_UPDATE_CHECK: "1" },
+      { ...environment, JIGUANG_NO_UPDATE_CHECK: "1", ...(probe ? {JIGUANG_SKILL_VERSION_PROBE:"1"} : {}) },
       undefined,
       timeout,
     );
+    if(result.errorCode || result.signal) localFailure(result.errorCode==="ETIMEDOUT" ? "process-timeout" : result.signal ? "process-exited" : "process-start-failed");
     let payload;
     try {
       payload = JSON.parse(result.stdout);
     } catch {
-      fail("SETUP_UPGRADE_CHECK_FAILED");
+      localFailure("invalid-result");
     }
     if (
       result.status !== 0 ||
       payload?.status !== "completed" ||
       payload.command !== "upgrade"
-    ) throw Object.assign(Error("SETUP_UPGRADE_CHECK_FAILED"),checkFailure(payload?.data?.requestFailure,now()));
+    ) {
+      if(!payload?.data?.requestFailure)localFailure(result.status!==0 ? "process-exited" : "invalid-result");
+      throw Object.assign(Error("SETUP_UPGRADE_CHECK_FAILED"),checkFailure(payload.data.requestFailure,now()));
+    }
     return payload.data;
   }
-  function latest(found, automatic) {
+  function latest(found, automatic, retry, background) {
     const previous = saved(),
       time = now();
     if (
-      automatic &&
+      automatic && !retry &&
       previous.checkedAt <= time &&
       time - previous.checkedAt < (previous.check ? day : 60_000)
     )
@@ -240,7 +253,7 @@ export function createSkillUpgrade({
       result = cliResult(
         found,
         ["upgrade", "--check", "--json"],
-        automatic ? 1200 : 15000,
+        automatic && !retry && !background ? 1200 : process.platform==="win32" ? 45000 : 15000,
       );
     } catch (error) {
       const diagnostic = checkFailure(error.requestFailure,time);
@@ -264,7 +277,7 @@ export function createSkillUpgrade({
     save({ ...previous, checkedAt: time, check });
     return check;
   }
-  function check({ automatic = false, verifiedRuntime } = {}) {
+  function check({ automatic = false, verifiedRuntime, retry, background } = {}) {
     if (!metadata.publicInstallEnabled)
       return { state: "blocked", code: "SETUP_PUBLIC_RUNTIME_UNAVAILABLE" };
     const found = (automatic ? verifiedRuntime : undefined) ?? selected();
@@ -274,7 +287,7 @@ export function createSkillUpgrade({
         code: "SETUP_NOT_READY",
         next: "check-and-install-runtime-first",
       };
-    const update = latest(found, automatic);
+    const update = latest(found, automatic, retry, background);
     if (!update) {
       const previous = saved();
       return {state:"check-unavailable",code:"SETUP_UPGRADE_CHECK_FAILED",...checkFailure(previous.requestFailure,Number.isSafeInteger(previous.checkedAt) ? previous.checkedAt : now())};
@@ -306,7 +319,7 @@ export function createSkillUpgrade({
       return { state: "blocked", code: "SETUP_UPGRADE_DEBUG_MANUAL_REQUIRED" };
     let hostPlan;
     if (found.route === "existing") {
-      const preview = cliResult(found, [
+      const preview = cliResult({...found,entry:found.launcher??found.entry}, [
         "upgrade",
         "--version",
         update.latestVersion,
@@ -320,7 +333,7 @@ export function createSkillUpgrade({
         preview.plan?.targetVersion !== update.latestVersion
       )
         fail("SETUP_UPGRADE_CHECK_FAILED");
-      hostPlan = preview.plan;
+      hostPlan = {...preview.plan,currentVersion:metadata.cliVersion};
     } else if (
       origin.kind === "managed" &&
       !skillRoot.startsWith(
@@ -405,7 +418,7 @@ export function createSkillUpgrade({
       fail("SETUP_UPGRADE_VERIFY_FAILED");
     return files;
   }
-  function activateStandalone(files, origin, runtimeFound, lockIdentity) {
+  function activateStandalone(files, origin, runtimeFound, lockIdentity, assertActive, claimSwitch) {
     if (source().binding !== origin.binding)
       fail("SETUP_UPGRADE_SOURCE_CHANGED");
     const parent = path.dirname(skillRoot);
@@ -500,6 +513,7 @@ export function createSkillUpgrade({
           pid: process.pid,
         },
       };
+      if(claimSwitch&&!claimSwitch())return {state:"pending-switch"};
       const pending = path.join(stateRoot, ".transaction-" + randomUUID());
       writeFileSync(pending, JSON.stringify(receipt) + "\n", {
         mode: 0o600,
@@ -519,6 +533,10 @@ export function createSkillUpgrade({
         source().binding !== origin.binding
       )
         fail("SETUP_UPGRADE_SOURCE_CHANGED");
+      if (assertActive && !assertActive()) {
+        rmSync(journal);
+        fail("SETUP_UPGRADE_PLAN_CHANGED");
+      }
       renameSync(skillRoot, backup);
       try {
         checkpoint("after-backup", {
@@ -586,7 +604,7 @@ export function createSkillUpgrade({
     if (response.status !== 0 || result.command !== "skills-show" || result.status !== "completed" ||
         result.data?.current !== metadata.cliVersion || result.data?.sourceDigest !== expected) fail("SETUP_UPGRADE_LOCAL_CHANGES");
   }
-  function upgrade(approvalHash, automaticLease) {
+  function upgrade(approvalHash, automaticLease, backgroundControl) {
     const report = check();
     if (report.state !== "needs-update") return report;
     if (approvalHash !== report.approvalHash)
@@ -601,6 +619,8 @@ export function createSkillUpgrade({
     }
     let identity;
     let runtimeChanged = false;
+    let endSwitch;
+    const claimSwitch=()=>Boolean(endSwitch=backgroundControl.beginSwitch());
     try {
       identity = fstatSync(fd);
       if (presentRecovery(stateRoot)) fail("SETUP_UPGRADE_BUSY");
@@ -627,12 +647,33 @@ export function createSkillUpgrade({
             createHash("sha256").update(bytes).digest("hex") !== baseline[name])) fail("SETUP_UPGRADE_LOCAL_CHANGES");
         }
       }
-      automaticLease?.applying({current:metadata.cliVersion,target,plan:report.plan});
+      if (backgroundControl && found.route === "existing") {
+        const launcher=found.launcher??found.entry, directory=path.dirname(path.dirname(launcher));
+        const manifest=readJson(path.join(directory,"package.json"));
+        if(manifest.exports?.["./runtime-generation"]?.default!=="./dist/distribution/generation.js")
+          return {state:"manual-required",reason:"UPGRADE_ORIGINAL_CHANNEL_REQUIRED",target};
+        const reply=execute(launcher,["__background-update",autoUpdateControl(home,skillRoot).status().revision,"--skill"],environment,undefined,300000);
+        if(reply.errorCode==="ETIMEDOUT"){runtimeChanged=true;fail("SETUP_UPGRADE_GLOBAL_TIMEOUT");}
+        if(reply.status!==0)fail("SETUP_UPGRADE_GLOBAL_FAILED");
+        const response=JSON.parse(reply.stdout);
+        if(!["updated","up_to_date"].includes(response.state))return {...response,target};
+        const active=activeHost(directory,target);
+        if(!active)fail("SETUP_UPGRADE_VERIFY_FAILED");
+        if(origin.kind==="managed")return {state:"updated",target,reloadRequired:true,originalCommandExecuted:false};
+        const files=bundleFiles({entry:path.join(active.directory,"dist/index.js")},target);
+        if(!automaticLease.active())return {state:"disabled",target};
+        automaticLease.applying({current:metadata.cliVersion,target,plan:report.plan});
+        const activation=activateStandalone(files,origin,{entry:path.join(active.directory,"dist/index.js")},identity,automaticLease.active,claimSwitch);
+        if(activation.state)return {...activation,target};
+        return {state:"updated",target,reloadRequired:true,originalCommandExecuted:false,...activation};
+      }
+      if (!backgroundControl) automaticLease?.applying({current:metadata.cliVersion,target,plan:report.plan});
       let next;
       if (found.route === "existing") {
         runtimeChanged = true;
+        const launcher=found.launcher??found.entry;
         const execution = execute(
-          found.entry,
+          launcher,
           automaticLease ? ["auto-update","run","--plan",digest(report.plan.hostPlan),"--json"] : [
             "upgrade",
             "--version",
@@ -646,6 +687,7 @@ export function createSkillUpgrade({
           undefined,
           240000,
         );
+        if(execution.errorCode==="ETIMEDOUT")fail("SETUP_UPGRADE_GLOBAL_TIMEOUT");
         let donePayload;
         try {
           donePayload = JSON.parse(execution.stdout);
@@ -661,19 +703,29 @@ export function createSkillUpgrade({
               : undefined,
           });
         const done = donePayload.data;
+        if (automaticLease && done?.state==="manual-required")
+          return {state:done.state,reason:done.reason,target};
         if (done?.state !== "updated") fail("SETUP_UPGRADE_VERIFY_FAILED");
         runtimeChanged = true;
-        next = found;
+        const active=activeHost?.(path.dirname(path.dirname(launcher)),target);
+        next = {entry:active ? path.join(active.directory,"dist/index.js") : launcher};
       } else {
         next = prepare(target);
         runtimeChanged = true;
       }
       const files = bundleFiles(next, target);
+      if (backgroundControl) {
+        if (origin.kind!=="standalone"&&!claimSwitch())return {state:"pending-switch",target};
+        if (!automaticLease.active()) return {state:"disabled",target};
+        if (source().binding !== origin.binding) fail("SETUP_UPGRADE_SOURCE_CHANGED");
+        automaticLease.applying({current:metadata.cliVersion,target,plan:report.plan});
+      }
       let activation = {};
       if (origin.kind === "standalone")
-        activation = activateStandalone(files, origin, next, identity);
+        activation = activateStandalone(files, origin, next, identity,automaticLease?.active,backgroundControl?claimSwitch:undefined);
       else if (found.route === "private") {
         if (automaticLease) verifyManagedSkill(found);
+        if (automaticLease && !automaticLease.active()) return {state:"disabled",target};
         const result = execute(
           next.entry,
           ["skills", "install", "jiguang-skill", "--json"],
@@ -692,6 +744,7 @@ export function createSkillUpgrade({
         )
           fail("SETUP_UPGRADE_ACTIVATION_FAILED");
       }
+      if(activation.state)return {...activation,target};
       return {
         state: "updated",
         currentVersion: metadata.cliVersion,
@@ -718,6 +771,7 @@ export function createSkillUpgrade({
         next: "inspect-installed-versions-before-retry",
       };
     } finally {
+      endSwitch?.();
       closeSync(fd);
       try {
         const current = lstatSync(lock);
@@ -768,28 +822,39 @@ export function createSkillUpgrade({
       /* 检查失败不改变原业务结果，也不自动安装或登录。 */
     }
   }
-  function autoUpdate(action, automatic = false, found) {
-    const control = autoUpdateControl(home,skillRoot);
+  function autoUpdate(action, automatic = false, found, retry) {
+    const control = updateControl ?? autoUpdateControl(home,skillRoot);
     if (action === "enable" || action === "disable") return control.set(action === "enable");
     const status = control.status();
     if (action === "status") return status;
     if (action !== "run") fail("SETUP_ARGUMENT_INVALID");
     if (!status.enabled) return {state:"disabled"};
+    if (!currentWrapper()) return {state:"skipped"};
     if (automatic && environment.JIGUANG_NO_UPDATE_CHECK === "1") return {state:"skipped"};
     const lease = control.claim(status.revision);
     if (!lease) return {state:"busy",reason:"SETUP_UPGRADE_BUSY"};
     const record = result => {
-      const hint = updateHint(result.reason);
+      if(result.state==="busy")return result;
+      const hint = result.requestFailure?.stage==="local-version-check" ? "本地版本检查未完成，请核对 Node 和私有运行时，再执行 auto-update run。" : updateHint(result.reason);
       if (hint) result = {...result,hint};
+      // 旧 worker 只可为自己已切换到当前目标的成功事务写入共享结果。
+      if(!currentWrapper() && (result.state!=="updated" || !currentWrapper(result.target??result.targetVersion)))return result;
+      if(result.state==="retry-later" && !result.retryAt)result={...result,retryAt:now()+60_000};
       control.record({...result,revision:status.revision,current:metadata.cliVersion,at:now()});
+      if(automatic && !retry && result.requestFailure?.reason==="process-timeout" && retryLocalCheck)
+        globalThis.queueMicrotask(()=>retryLocalCheck({revision:status.revision,checkedAt:result.checkedAt}));
       return result;
     };
     try {
       if (!lease.active()) return {state:"disabled"};
       const last = control.status().lastRun;
+      if (retry?.background && retry.revision!==status.revision) return {state:"skipped"};
+      if (retry && !retry.background && (retry.revision!==status.revision || retry.checkedAt!==last?.checkedAt ||
+          last?.revision!==status.revision || last?.state!=="retry-later" ||
+          last?.requestFailure?.reason!=="process-timeout")) return {state:"skipped"};
       if (last?.state === "paused" && last.revision === status.revision) return last;
-      if (automatic && last?.state === "retry-later" && now() < (last.retryAt ?? last.at+60_000)) return last;
-      const available = check({automatic,verifiedRuntime:found});
+      if (automatic && (!retry||retry.background) && last?.state === "retry-later" && now() < (last.retryAt ?? last.at+60_000)) return last;
+      const available = check({automatic,verifiedRuntime:found,retry:retry?.background ? undefined : retry,background:Boolean(retry?.background)});
       if (available.state === "check-unavailable") return record({...available,state:"retry-later",reason:available.code});
       if (!["needs-update","update-available"].includes(available.state)) return record(available);
       const target = available.plan?.targetVersion ?? available.latestVersion;
@@ -798,8 +863,10 @@ export function createSkillUpgrade({
       const plan = automatic ? check() : available;
       if (plan.state !== "needs-update") return record(plan);
       if (plan.plan.targetVersion !== target || plan.skipped || automatic && saved().lastPromptAt > now()-day) return record({state:"skipped",target});
-      const result = upgrade(plan.approvalHash,lease);
+      const result = upgrade(plan.approvalHash,lease,retry?.background ? (activity??control) : undefined);
       if (result.state !== "failed") return record(result);
+      if (!result.runtimeChanged&&result.code==="SETUP_DOWNLOAD_UNAVAILABLE")
+        return record({...result,state:"retry-later",reason:result.code,target,retryAt:now()+60_000});
       return record({...result,state:!result.runtimeChanged && result.code === "SETUP_UPGRADE_CHECK_FAILED" ? "retry-later" : "paused",reason:result.code});
     } catch (error) {
       return record({...(error.message === "SETUP_UPGRADE_CHECK_FAILED" ? checkFailure(error.requestFailure,now()) : {}),state:error.message === "SETUP_UPGRADE_CHECK_FAILED" ? "retry-later" : "paused",reason:/^SETUP_[A-Z_]+$/u.test(error.message)?error.message:"SETUP_UPGRADE_FAILED"});

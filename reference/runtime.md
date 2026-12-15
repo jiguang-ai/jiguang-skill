@@ -82,7 +82,7 @@ CLI 受管副本的实际业务工作流读取 skills show 的活动版本，匹
 
 更新渠道跟随 CLI 的选择；未选择时默认 `latest`，不根据版本名中的 `beta` 改选渠道。`latest` 可以指向带预发布后缀的版本，仍按版本顺序判断是否有更新。
 
-正式版默认在在线业务成功后检查并安装同一主次版本的稳定补丁，成功检查缓存 24 小时。使用 `jiguang-cli auto-update disable` 持续关闭，`enable` 恢复，`status` 查看最近结果，`run` 按当前策略执行。独立 Skill 可用 `node "<Skill目录>/scripts/runtime.mjs" auto-update status` 及相同子命令。市场目录由原渠道更新，旧包无完整性依据或安装文件已修改时暂停。新版下次调用生效，重新加载 Skill。
+正式版默认在在线业务成功后投递后台任务并返回。后台检查并准备同一主次版本的稳定补丁，成功查版缓存 24 小时。已开始的业务使用原版本，更新在下一次调用生效。使用 `jiguang-cli auto-update disable` 持续关闭，`enable` 恢复，`status` 查看最近结果，`run` 按当前策略执行。独立 Skill 可用 `node "<Skill目录>/scripts/runtime.mjs" auto-update status` 及相同子命令。市场目录由原渠道更新，旧包无完整性依据或安装文件已修改时暂停。独立 Skill 切换后重新加载。
 
 ```sh
 node "<Skill目录>/scripts/runtime.mjs" upgrade --check
@@ -123,3 +123,5 @@ node "<recoveryProgram的实际路径>" --recover "<recoveryReceipt的实际路�
 卸载 Skill 不自动删除运行时或登录数据；退出账号先经同一入口执行 auth logout，清理仅限用户明确指定的版本目录。
 
 自动更新遇到临时网络故障时，`auto-update status` 可查看上次检查原因和下次重试时间。自动检查退避一分钟。检测到本地修改时，请先备份修改并恢复原渠道的文件，再执行 `auto-update enable`。旧版空锁会提示核对安装状态，确认原操作结束后可执行 `auto-update enable`、`auto-update run` 恢复。
+
+CLI 与受管 Skill 共用已经发布的运行时，独立安装保留私有运行时与旧目录。对于已激活新运行时且另设 npm 产品目录的安装，可用物理 CLI 的 `upgrade --dry-run` 核对原安装计划，再按提示手动应用。

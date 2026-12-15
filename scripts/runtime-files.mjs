@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import { Buffer } from "node:buffer";
 import { randomUUID, createHash } from "node:crypto";
 import {
@@ -135,13 +137,18 @@ export function updateHint(reason) {
     case "SETUP_UPGRADE_PLAN_CHANGED":
     case "UPGRADE_INSTALLATION_CHANGED": return "安装目录或来源已变化。请核对安装位置和版本，再执行 auto-update enable。";
     case "SETUP_UPGRADE_CHECK_FAILED":
+    case "UPGRADE_DOWNLOAD_UNAVAILABLE":
+    case "SETUP_DOWNLOAD_UNAVAILABLE":
     case "UPGRADE_SOURCE_UNAVAILABLE": return "请检查网络和更新源，稍后重试。";
     case "UPGRADE_LEGACY_EMPTY_LOCK": return "旧版更新锁缺少记录。请核对安装状态，确认原操作结束后执行 auto-update enable 和 auto-update run。";
+    case "UPGRADE_BACKGROUND_GLOBAL_UNSUPPORTED": return "请使用 jiguang-cli upgrade --dry-run 检查原 npm 安装，再通过 upgrade 应用。";
+    case "UPGRADE_TRANSACTION_OWNER_UNKNOWN": return "原 npm 安装事务锁缺少持有者记录。请由安装管理员核对运行进程、安装版本和该事务，再处理遗留锁。";
+    case "SETUP_UPGRADE_GLOBAL_TIMEOUT": return "全局 CLI 升级进程等待超时。请先用物理 CLI 查 auto-update status，并核对各组件版本。";
     case "UPGRADE_LOCK_OWNER_UNKNOWN": return "无法确认更新锁归属。请核对安装目录和正在运行的更新进程。";
   }
 }
 
-export function autoUpdateControl(home, installation) {
+export function autoUpdateControl(home, installation, history) {
   const root = path.join(home, ".jiguang-cli", "state", "auto-update");
   const key = createHash("sha256").update(installation).digest("hex");
   const policyFile = path.join(root, "policy.json");
@@ -189,6 +196,11 @@ export function autoUpdateControl(home, installation) {
       if (Number.isSafeInteger(value?.pid) && value.pid > 0 && typeof value.nonce === "string" && /^[a-zA-Z0-9-]{1,64}$/u.test(value.nonce))
         return {...result,owner:{pid:value.pid,at:value.at,nonce:value.nonce},directory:stat.isDirectory()};
     } catch { /* 不从未知文件推断进程已退出。 */ }
+    // writer 可能在 lstat 后、读取 owner 之前正常退出。
+    try {
+      const current=lstatSync(file,{bigint:true});
+      if(current.dev!==stat.dev || current.ino!==stat.ino)return {changed:true};
+    } catch(error){if(error.code==="ENOENT")return;throw error;}
     return result;
   }
   function dead(owner) {
@@ -198,10 +210,11 @@ export function autoUpdateControl(home, installation) {
   }
   function status() {
     const current = snapshot(lockFile);
-    const last = read(resultFile);
-    const hint = updateHint(last?.reason);
+    const config=policy();
+    const last = read(resultFile) ?? history?.(config.revision);
+    const hint = last?.requestFailure?.stage==="local-version-check" ? last.hint : updateHint(last?.reason);
     const lockReason = current?.empty ? "UPGRADE_LEGACY_EMPTY_LOCK" : "UPGRADE_LOCK_OWNER_UNKNOWN";
-    return { ...policy(),lastRun:last ? {...last,...(hint ? {hint} : {})} : null,pending:Boolean(current),
+    return { ...config,lastRun:last ? {...last,...(hint ? {hint} : {})} : null,pending:Boolean(current),
       ...(current ? {lockFile,owner:current.owner ?? null,...(!current.owner ? {lockReason,lockHint:updateHint(lockReason)} : {})} : {}) };
   }
   function set(enabled) {
@@ -211,7 +224,7 @@ export function autoUpdateControl(home, installation) {
   function release(file, token) {
     if (snapshot(file)?.owner?.nonce !== token) return;
     // 先移走整个非空目录，避免清理 owner 时另一个进程把空目录当成可替换目标。
-    const retired = file + ".done-" + token;
+    const retired = path.join(root, ".done-" + path.basename(file) + "-" + token);
     renameSync(file,retired);
     rmSync(retired,{recursive:true,force:true});
   }
@@ -259,11 +272,83 @@ export function autoUpdateControl(home, installation) {
     }
     return {active,close:() => release(lockFile,token.nonce),applying};
   }
-  return { status, set, claim, record: result => write(resultFile, result) };
+  const switching = path.join(root,key + ".switch");
+  const readers = path.join(root,key + ".readers");
+  function useToken() { return {pid:process.pid,at:Date.now(),nonce:randomUUID()}; }
+  function retireDeadWriter(writer) {
+    if(!writer?.owner||!dead(writer.owner))return false;
+    // Keeping the nonempty retired directory prevents a delayed observer replacing a later writer.
+    try{renameSync(switching,switching+".interrupted-"+writer.owner.nonce);}
+    catch(error){
+      if(!["ENOENT","EEXIST","ENOTEMPTY","EPERM","EACCES"].includes(error.code))throw error;
+      if(snapshot(switching)?.owner?.nonce===writer.owner.nonce)fail("SETUP_UPGRADE_RECOVERY_REQUIRED");
+    }
+    return true;
+  }
+  async function enterBusiness({immutable=false}={}) {
+    physicalDirectory(readers,true,true);
+    const owner = useToken();
+    const file = path.join(readers,owner.nonce);
+    for (;;) {
+      if (!publish(file,owner)) fail("SETUP_UPGRADE_BUSY");
+      const writer = snapshot(switching);
+      if (!writer) return () => release(file,owner.nonce);
+      release(file,owner.nonce);
+      if (writer.changed) continue;
+      if (!writer.owner) fail("SETUP_UPGRADE_RECOVERY_REQUIRED");
+      if (retireDeadWriter(writer)) continue;
+      // Existing and incoming executable generations remain pinned until the process exits.
+      if(immutable)return ()=>{};
+      await delay(20);
+    }
+  }
+  function beginSwitch() {
+    physicalDirectory(readers,true,true);
+    const owner = useToken();
+    if (!publish(switching,owner)) {
+      if(!retireDeadWriter(snapshot(switching)) || !publish(switching,owner))return;
+    }
+    const close = () => release(switching,owner.nonce);
+    try {
+      for (const name of readdirSync(readers)) {
+        // publish/release temporarily use distinct directories. Conservatively defer this attempt.
+        const file = path.join(readers,name);
+        const reader = snapshot(file);
+        if (!reader) continue;
+        if (reader.directory && reader.owner?.nonce===name && dead(reader.owner)) release(file,name);
+        else if(reader.directory && name===reader.owner?.nonce+".done-"+reader.owner?.nonce && dead(reader.owner))release(file,reader.owner.nonce);
+        else { close(); return; }
+      }
+      return close;
+    } catch (error) { close(); throw error; }
+  }
+  function schedule(entry, args, environment) {
+    if (environment.JIGUANG_NO_UPDATE_CHECK === "1") return;
+    const current = status(), last=current.lastRun;
+    if (!current.enabled || current.pending && !recoverable(snapshot(lockFile))) return;
+    if (last?.revision===current.revision) {
+      if (last.state==="paused" || last.state==="retry-later" && Date.now()<last.retryAt) return;
+      if (["up-to-date","up_to_date","local_newer","manual-required","needs-channel-update"].includes(last.state) &&
+          Date.now()>=last.at && Date.now()-last.at<86400000) return;
+    }
+    const child=spawn(process.execPath,[entry,...args,current.revision],{
+      detached:true,windowsHide:true,stdio:"ignore",shell:false,env:environment
+    });
+    child.once("error",()=>{});child.unref();
+  }
+  return {status,set,claim,enterBusiness,beginSwitch,schedule,record:result=>write(resultFile,result)};
 }
 
 
 // 发布时按 npm 实际文件集合生成摘要。安装目录新增、丢失或修改文件时暂停。
+export function temporaryNpmDownload(output) {
+  if(typeof output!=="string"||output.length>65536)return false;
+  try {
+    const code=JSON.parse(output)?.error?.code;
+    return ["EAI_AGAIN","ETIMEDOUT","ESOCKETTIMEDOUT","ECONNRESET","ECONNREFUSED","ENETUNREACH","EHOSTUNREACH","E429","E502","E503","E504"].includes(code);
+  } catch{return false;}
+}
+
 export function verifyReleasePackage(directory) {
   const hash = bytes => createHash("sha256").update(bytes).digest("hex");
   const manifest = JSON.parse(plainFile(path.join(directory,"package.json")).toString("utf8"));
