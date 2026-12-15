@@ -5,14 +5,14 @@ license: "Proprietary"
 metadata:
   build-target: "release"
   distribution: "cli-managed"
-  version: "0.1.3"
+  version: "0.1.5"
   keywords: "极光, Jiguang, JPush, SDK 集成, 推送诊断, 版本监控"
   aliases: "极光 Skill, JPush Skill"
   category: developer-tools
   author: 极光团队
   requires: "Node.js >=20.19.0, npm; 初始化入口按需复用或准备 JPush 运行时"
   install: "jiguang-cli skills install jiguang-skill"
-  update-policy: "check-on-use; explicit-confirmation; preserve-install-source"
+  update-policy: "stable-patch-on-use; user-disable; preserve-install-source"
 ---
 
 # 极光统一 Skill
@@ -67,7 +67,7 @@ metadata:
 解释 status、data、warnings、error、meta 与退出码。空集不等于零，unknown / unverified 不等于失败或已支持；静态分析完成不代表设备注册或消息送达。统计范围、分页和缺失项按命中工作流说明，不编造字段或累计结果。
 
 
-实际功能使用前会按 24 小时缓存检查新版；检查或提醒不代表更新授权。用户要求更新或收到提示后选择立即更新时，按[运行说明](reference/runtime.md#更新与卸载)先展示 Skill、CLI 和产品包整体计划，确认后更新；稍后或跳过版本不安装。市场管理的 Skill 由原渠道更新，不覆盖市场目录。更新成功后重新读取 Skill，再开始下一次任务，不自动重放原业务命令。无需额外配置更新源；SDK 公开版本查询仍走对应工作流。
+正式版默认在在线业务成功后检查并安装同一主次版本的稳定补丁，成功检查缓存 24 小时。使用 `jiguang-cli auto-update disable` 持续关闭，`enable` 恢复，`status` 查看最近结果，`run` 按当前策略执行。独立 Skill 可用 `node "<Skill目录>/scripts/runtime.mjs" auto-update status` 及相同子命令。市场目录由原渠道更新，旧包无完整性依据或安装文件已修改时暂停。新版下次调用生效，重新加载 Skill。
 
 ## 上手示例
 
