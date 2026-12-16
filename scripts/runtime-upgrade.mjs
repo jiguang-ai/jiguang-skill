@@ -18,7 +18,7 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { pathToFileURL } from "node:url";
 import {
-  patchEligible, autoUpdateControl, updateHint, verifyReleasePackage,
+  patchEligible, autoUpdateControl, updateHint, verifyReleasePackage, updateOwnerExited,
   plainFile as readRuntimeFile,
   physicalDirectory as runtimeDirectory,
 } from "./runtime-files.mjs";
@@ -111,16 +111,49 @@ export function readSkillTree(root, { plainFile, physicalDirectory }) {
   return files;
 }
 
-const fileDigest = (files) =>
-  digest(
+const fileHashes = (files) =>
     [...files]
       .sort(([a], [b]) => a.localeCompare(b, "en"))
       .map(([name, bytes]) => [
         name,
         createHash("sha256").update(bytes).digest("hex"),
-      ]),
-  );
+      ]);
+const fileDigest = (files) => digest(fileHashes(files));
 
+// 保留入口和父目录，只通过同一文件系统内的 rename 发布单个完整文件。
+const sealedEntry = files => files.get("scripts/runtime.mjs")?.toString("utf8").startsWith("// jiguang-standalone-runtime-v1\n");
+function copyTree(files, destination, physicalDirectory) {
+  for (const [name, bytes] of files) {
+    const target = path.join(destination, name);
+    physicalDirectory(path.dirname(target), true);
+    writeFileSync(target, bytes, { flag: "wx", mode: 0o600 });
+  }
+}
+function publishFiles(root, before, after, physicalDirectory, checkpoint = () => {}) {
+  const current = readSkillTree(root,{plainFile:readRuntimeFile,physicalDirectory});
+  const names = new Set([...before.keys(), ...after.keys(), ...current.keys()]);
+  const same = (a,b) => a === b || Boolean(a && b && a.equals(b));
+  // 中断后每一项只允许是登记的旧值或新值；有第三方修改时整批停止。
+  for (const name of names) {
+    const value=current.get(name);
+    if(!same(value,before.get(name)) && !same(value,after.get(name)))fail("SETUP_UPGRADE_RECOVERY_CHANGED");
+  }
+  const scratch = path.join(path.dirname(root),".jiguang-skill-file-"+randomUUID());
+  for (const name of [...names].sort((a,b)=>Number(a==="scripts/runtime.mjs")-Number(b==="scripts/runtime.mjs"))) {
+    const value=after.get(name), prior=current.get(name);
+    if(same(value,prior))continue;
+    const target=path.join(root,name);
+    physicalDirectory(path.dirname(target),true);
+    let actual;
+    try { actual=readRuntimeFile(target,2*1024*1024); } catch(error) { if(error.code!=="ENOENT")throw error; }
+    if(!same(actual,prior))fail("SETUP_UPGRADE_RECOVERY_CHANGED");
+    if(value) {
+      writeFileSync(scratch,value,{mode:0o600,flag:"wx"});
+      try {renameSync(scratch,target);} finally {rmSync(scratch,{force:true});}
+    } else {rmSync(target);}
+    checkpoint("file-published",{root,name});
+  }
+}
 /** 仅协调现有 CLI 版本查询与运行时安装，不增加网络出口或执行下载脚本。 */
 export function createSkillUpgrade({
   home,
@@ -428,6 +461,7 @@ export function createSkillUpgrade({
     mkdirSync(staged, { mode: 0o700 });
     const stagedIdentity = lstatSync(staged),
       parentIdentity = lstatSync(parent);
+    let preserveStaged=false;
     try {
       const next = new Map(files);
       const packageRoot = path.dirname(path.dirname(runtimeFound.entry));
@@ -478,11 +512,9 @@ export function createSkillUpgrade({
           .map(([name,bytes]) => [name,createHash("sha256").update(bytes).digest("hex")]));
         next.set("reference/source-info.json",Buffer.from(JSON.stringify(descriptor)));
       }
-      for (const [name, bytes] of next) {
-        const filename = path.join(staged, ...name.split("/"));
-        physicalDirectory(path.dirname(filename), true);
-        writeFileSync(filename, bytes, { mode: 0o600, flag: "wx" });
-      }
+      copyTree(next,staged,physicalDirectory);
+      const stable=sealedEntry(origin.files);
+      if(stable && !sealedEntry(next))fail("SETUP_UPGRADE_VERIFY_FAILED");
       const expected = fileDigest(next);
       if (
         fileDigest(tree(staged)) !== expected ||
@@ -514,6 +546,14 @@ export function createSkillUpgrade({
         },
       };
       if(claimSwitch&&!claimSwitch())return {state:"pending-switch"};
+      if(stable) {
+        mkdirSync(backup,{mode:0o700});
+        copyTree(origin.files,backup,physicalDirectory);
+        if(fileDigest(tree(backup))!==receipt.old.digest)fail("SETUP_UPGRADE_SOURCE_CHANGED");
+        const stat=lstatSync(backup);
+        receipt.schemaVersion=2;
+        receipt.backupIdentity={dev:stat.dev,ino:stat.ino};
+      }
       const pending = path.join(stateRoot, ".transaction-" + randomUUID());
       writeFileSync(pending, JSON.stringify(receipt) + "\n", {
         mode: 0o600,
@@ -537,6 +577,19 @@ export function createSkillUpgrade({
         rmSync(journal);
         fail("SETUP_UPGRADE_PLAN_CHANGED");
       }
+      if(stable) {
+        try {
+          checkpoint("after-backup",{root:skillRoot,backup,staged,journal});
+          publishFiles(skillRoot,origin.files,next,physicalDirectory,checkpoint);
+          checkpoint("after-activation",{root:skillRoot,backup,staged,journal});
+          if(fileDigest(tree(skillRoot))!==expected)fail("SETUP_UPGRADE_VERIFY_FAILED");
+        } catch(error) {
+          preserveStaged=true;
+          publishFiles(skillRoot,next,origin.files,physicalDirectory);
+          preserveStaged=false;
+          throw error;
+        }
+      } else {
       renameSync(skillRoot, backup);
       try {
         checkpoint("after-backup", {
@@ -568,6 +621,7 @@ export function createSkillUpgrade({
         renameSync(backup, skillRoot);
         throw error;
       }
+      }
       return {
         backupDirectory: display(backup),
         recoveryReceipt: display(journal),
@@ -582,7 +636,7 @@ export function createSkillUpgrade({
       try {
         const current = lstatSync(staged);
         if (
-          current.dev === stagedIdentity.dev &&
+          !preserveStaged && current.dev === stagedIdentity.dev &&
           current.ino === stagedIdentity.ino &&
           !current.isSymbolicLink()
         )
@@ -894,7 +948,7 @@ export function recoverSkillUpgrade(
   const original = plainFile(receiptFile, 16384).toString("utf8"),
     receipt = JSON.parse(original);
   if (
-    receipt.schemaVersion !== 1 ||
+    ![1,2].includes(receipt.schemaVersion) ||
     receipt.homeBinding !== digest(realpathSync(home)) ||
     !path.isAbsolute(receipt.root ?? "") ||
     receipt.parent !== path.dirname(receipt.root) ||
@@ -912,12 +966,35 @@ export function recoverSkillUpgrade(
   // 恢复声明先独占；新升级即使抢到短窗口中的空锁，也会看到声明并停止。
   const claim = path.join(directory, ".recovery.lock"),
     lock = path.join(directory, ".upgrade.lock");
-  let claimFd, claimIdentity, fd, identity;
-  try {
-    claimFd = openSync(claim, "wx", 0o600);
-  } catch {
-    fail("SETUP_UPGRADE_BUSY");
+  // 独占同一入口的切换，避免两个恢复者并发清理同一个死进程锁。
+  const stable = receipt.schemaVersion === 2;
+  const leave = stable ? autoUpdateControl(home, receipt.root).beginSwitch() : undefined;
+  if (stable && !leave) fail("SETUP_UPGRADE_BUSY");
+  const binding = digest(original);
+  const ownerRecord = (stat) => JSON.stringify({pid:process.pid,
+    ...(stable ? {recovery:binding,dev:stat.dev,ino:stat.ino} : {})}) + "\n";
+  const previousRecovery = (owner, stat) => stable && owner.recovery === binding &&
+    owner.dev === stat.dev && owner.ino === stat.ino;
+  function retire(file, allowUpgradeOwner = false) {
+    const stat = lstatSync(file, {throwIfNoEntry:false});
+    if (!stat) return;
+    let owner;
+    try { owner = JSON.parse(plainFile(file, 1024)); }
+    catch { fail("SETUP_UPGRADE_BUSY"); }
+    if (!Number.isSafeInteger(owner?.pid) || owner.pid < 1) fail("SETUP_UPGRADE_BUSY");
+    if (!updateOwnerExited(owner.pid)) fail("SETUP_UPGRADE_BUSY");
+    const originalOwner = allowUpgradeOwner && stat.dev === receipt.lock?.dev &&
+      stat.ino === receipt.lock.ino && owner.pid === receipt.lock.pid;
+    if (stat.isSymbolicLink() || !(originalOwner || previousRecovery(owner, stat)))
+      fail("SETUP_UPGRADE_RECOVERY_CHANGED");
+    const still = lstatSync(file);
+    if (still.dev !== stat.dev || still.ino !== stat.ino) fail("SETUP_UPGRADE_RECOVERY_CHANGED");
+    rmSync(file);
   }
+  function acquire(file) {
+    try { return openSync(file,"wx",0o600); } catch { fail("SETUP_UPGRADE_BUSY"); }
+  }
+  let claimFd, claimIdentity, fd, identity;
   const release = (file, handle, owned) => {
     if (handle !== undefined) closeSync(handle);
     if (!owned) return;
@@ -934,48 +1011,14 @@ export function recoverSkillUpgrade(
     }
   };
   try {
+    if (stable) retire(claim);
+    claimFd = acquire(claim);
     claimIdentity = fstatSync(claimFd);
-    writeFileSync(claimFd, JSON.stringify({ pid: process.pid }) + "\n");
-    let old;
-    try {
-      old = lstatSync(lock);
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-    }
-    if (old) {
-      let owner;
-      try {
-        owner = JSON.parse(plainFile(lock, 1024).toString("utf8"));
-      } catch {
-        fail("SETUP_UPGRADE_BUSY");
-      }
-      if (!Number.isInteger(owner.pid) || owner.pid < 1)
-        fail("SETUP_UPGRADE_BUSY");
-      try {
-        process.kill(owner.pid, 0);
-        fail("SETUP_UPGRADE_BUSY");
-      } catch (error) {
-        if (error.code !== "ESRCH") throw error;
-      }
-      if (
-        old.isSymbolicLink() ||
-        old.dev !== receipt.lock?.dev ||
-        old.ino !== receipt.lock?.ino ||
-        owner.pid !== receipt.lock.pid
-      )
-        fail("SETUP_UPGRADE_RECOVERY_CHANGED");
-      const still = lstatSync(lock);
-      if (still.dev !== old.dev || still.ino !== old.ino)
-        fail("SETUP_UPGRADE_RECOVERY_CHANGED");
-      rmSync(lock);
-    }
-    try {
-      fd = openSync(lock, "wx", 0o600);
-    } catch {
-      fail("SETUP_UPGRADE_BUSY");
-    }
+    writeFileSync(claimFd, ownerRecord(claimIdentity));
+    retire(lock, true);
+    fd = acquire(lock);
     identity = fstatSync(fd);
-    writeFileSync(fd, JSON.stringify({ pid: process.pid }) + "\n");
+    writeFileSync(fd, ownerRecord(identity));
     // 持有与升级相同的锁后重新核对所有恢复依据。
     if (plainFile(receiptFile, 16384).toString("utf8") !== original)
       fail("SETUP_UPGRADE_RECOVERY_CHANGED");
@@ -1003,8 +1046,49 @@ export function recoverSkillUpgrade(
         throw error;
       }
     };
-    if (matches(receipt.root, receipt.old))
-      return { state: "restored", changed: false };
+    // 旧入口可能无法识别僵尸进程。原树已核实恢复后，收尾收据持有者的发布锁和更新状态。
+    const restored = (changed) => {
+      if (process.platform === "linux")
+        autoUpdateControl(home, receipt.root).finishInterruptedUpdate(receipt.lock?.pid);
+      return { state: "restored", changed, ...(changed ? {reloadRequired:true} : {}) };
+    };
+    if (matches(receipt.root, receipt.old)) return restored(false);
+    if(receipt.schemaVersion===2) {
+      const stat=lstatSync(receipt.root);
+      if(stat.isSymbolicLink() || stat.dev!==receipt.old.dev || stat.ino!==receipt.old.ino ||
+         !matches(receipt.backup,{...receipt.old,...receipt.backupIdentity}))fail("SETUP_UPGRADE_RECOVERY_CHANGED");
+      const options={plainFile,physicalDirectory};
+      const old=readSkillTree(receipt.backup,options);
+      // 已完成升级会清除 staged。恢复前固定整代的逐文件摘要，进程中止后
+      // 仍可校验混合目录的每个成员，且无需保留第二份新版内容。
+      if (!/^[a-f0-9]{64}$/u.test(receipt.next?.digest)) fail("SETUP_UPGRADE_RECOVERY_INVALID");
+      const manifest = path.join(directory, "restore-" + receipt.next.digest + ".json");
+      const current = readSkillTree(receipt.root,options);
+      let hashes;
+      if (fileDigest(current) === receipt.next.digest) hashes = fileHashes(current);
+      else if (matches(receipt.staged,receipt.next)) hashes = fileHashes(readSkillTree(receipt.staged,options));
+      if (hashes) {
+        const tmp = manifest + "." + randomUUID();
+        try {
+          writeFileSync(tmp, JSON.stringify(hashes), {flag:"wx",mode:0o600});
+          renameSync(tmp,manifest);
+        } finally { rmSync(tmp,{force:true}); }
+      } else {
+        try { hashes = JSON.parse(plainFile(manifest,2*1024*1024)); }
+        catch { fail("SETUP_UPGRADE_RECOVERY_CHANGED"); }
+      }
+      if (digest(hashes) !== receipt.next.digest) fail("SETUP_UPGRADE_RECOVERY_CHANGED");
+      const allowed = new Map(hashes), existing = new Map(fileHashes(current));
+      const prior = new Map(fileHashes(old));
+      for (const name of new Set([...existing.keys(),...allowed.keys(),...prior.keys()])) {
+        const value = existing.get(name);
+        if (value !== allowed.get(name) && value !== prior.get(name)) fail("SETUP_UPGRADE_RECOVERY_CHANGED");
+      }
+      publishFiles(receipt.root,current,old,physicalDirectory,checkpoint);
+      if(!matches(receipt.root,receipt.old))fail("SETUP_UPGRADE_RECOVERY_CHANGED");
+      rmSync(manifest);
+      return restored(true);
+    }
     if (!matches(receipt.backup, receipt.old))
       fail("SETUP_UPGRADE_RECOVERY_CHANGED");
     let current;
@@ -1025,12 +1109,12 @@ export function recoverSkillUpgrade(
       );
     }
     renameSync(receipt.backup, receipt.root);
-    return { state: "restored", changed: true, reloadRequired: true };
+    return restored(true);
   } finally {
     try {
       release(lock, fd, identity);
     } finally {
-      release(claim, claimFd, claimIdentity);
+      try { release(claim, claimFd, claimIdentity); } finally { leave?.(); }
     }
   }
 }
@@ -1048,7 +1132,7 @@ function presentRecovery(directory) {
 let direct = false;
 try {
   direct =
-    Boolean(process.argv[1]) &&
+    Boolean(process.argv[1]) && path.basename(process.argv[1]) === "runtime-upgrade.mjs" &&
     pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url;
 } catch {
   /* 被导入时不执行恢复。 */

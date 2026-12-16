@@ -11,6 +11,7 @@ import {
   openSync,
   closeSync,
   fstatSync,
+  statfsSync,
   readFileSync,
   readdirSync,
   writeFileSync,
@@ -31,6 +32,33 @@ export const present = (filename) => {
     throw error;
   }
 };
+
+// Linux 保留待父进程回收的 PID，kill(pid, 0) 对这种已停止执行的进程仍成功。
+export function updateOwnerExited(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); }
+  catch (error) { return error.code === "ESRCH"; }
+  if (process.platform !== "linux") return false;
+  const filename = "/proc/" + pid + "/stat";
+  function zombieStart() {
+    const row = readFileSync(filename, "utf8");
+    // comm 可以包含空格、右括号和换行，第 3 字段从最后一个右括号之后开始。
+    const end = row.lastIndexOf(") ");
+    if (!row.startsWith(pid + " (") || end < 0) return;
+    const fields = row.slice(end + 2).trim().split(/\s+/u);
+    if (fields[0] === "Z" && /^\d+$/u.test(fields[19])) return fields[19];
+  }
+  try {
+    const start = zombieStart();
+    if (!start) return false;
+    const status = "/proc/self/status";
+    const proc = lstatSync("/proc");
+    if (!proc.isDirectory() || statfsSync("/proc").type !== 0x9fa0 ||
+        lstatSync(filename).dev !== proc.dev || lstatSync(status).dev !== proc.dev) return false;
+    const ids = /^NSpid:[ \t]*(.*)$/mu.exec(readFileSync(status, "utf8"))?.[1].trim();
+    return ids === String(process.pid) && zombieStart() === start;
+  } catch { return false; }
+}
 
 // 初始化、升级与显式恢复共用同一物理路径和普通文件校验。
 export function plainFile(filename, maximum = 65536) {
@@ -204,9 +232,7 @@ export function autoUpdateControl(home, installation, history) {
     return result;
   }
   function dead(owner) {
-    if (!owner) return false;
-    try { process.kill(owner.pid,0); return false; }
-    catch (error) { return error.code === "ESRCH"; }
+    return updateOwnerExited(owner?.pid);
   }
   function status() {
     const current = snapshot(lockFile);
@@ -234,11 +260,12 @@ export function autoUpdateControl(home, installation, history) {
     // 才能保证老进程拿到的 revision 已失效；仅按文件年龄无法证明这一点。
     return lock?.empty && present(policyFile) && lstatSync(policyFile,{bigint:true}).mtimeNs > lock.ctime;
   }
-  function claim(revision) {
+  function claim(revision, interruptedOwner) {
     physicalDirectory(root,true,true);
     const token = {pid:process.pid,at:Date.now(),nonce:randomUUID()};
-    if (!publish(lockFile,token)) {
+    if (interruptedOwner || !publish(lockFile,token)) {
       const old = snapshot(lockFile);
+      if (interruptedOwner && (old?.owner?.nonce !== interruptedOwner.nonce || old.owner.pid !== interruptedOwner.pid)) return;
       if (!recoverable(old)) return;
       const guard = lockFile + ".recover";
       if (!publish(guard,token)) {
@@ -254,6 +281,7 @@ export function autoUpdateControl(home, installation, history) {
         if (!current || current.dev !== old.dev || current.ino !== old.ino ||
             current.owner?.nonce !== old.owner?.nonce || !recoverable(current)) return;
         const last = read(resultFile);
+        if (interruptedOwner && (last?.state !== "applying" || last.nonce !== interruptedOwner.nonce)) return;
         if (last?.state === "applying" && (!current.owner || last.nonce === current.owner.nonce))
           write(resultFile,{...last,revision,state:"paused",reason:"UPGRADE_INTERRUPTED",recovery:"inspect-installation-before-enable"});
         const retired = lockFile + ".retired-" + token.nonce;
@@ -284,6 +312,13 @@ export function autoUpdateControl(home, installation, history) {
       if(snapshot(switching)?.owner?.nonce===writer.owner.nonce)fail("SETUP_UPGRADE_RECOVERY_REQUIRED");
     }
     return true;
+  }
+  function finishInterruptedUpdate(pid) {
+    if (!Number.isSafeInteger(pid) || pid <= 0) return;
+    const writer = snapshot(switching);
+    if (writer?.owner?.pid === pid) retireDeadWriter(writer);
+    const worker = snapshot(lockFile)?.owner;
+    if (worker?.pid === pid) claim(policy().revision, worker)?.close();
   }
   async function enterBusiness({immutable=false}={}) {
     physicalDirectory(readers,true,true);
@@ -336,7 +371,7 @@ export function autoUpdateControl(home, installation, history) {
     });
     child.once("error",()=>{});child.unref();
   }
-  return {status,set,claim,enterBusiness,beginSwitch,schedule,record:result=>write(resultFile,result)};
+  return {status,set,claim,enterBusiness,beginSwitch,finishInterruptedUpdate,schedule,record:result=>write(resultFile,result)};
 }
 
 
