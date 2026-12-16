@@ -3,7 +3,7 @@
 import "node:module";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statfsSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { URL, fileURLToPath, pathToFileURL } from "node:url";
@@ -128,6 +128,33 @@ const present = (filename) => {
 		throw error;
 	}
 };
+function updateOwnerExited(pid) {
+	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+	} catch (error) {
+		return error.code === "ESRCH";
+	}
+	if (process.platform !== "linux") return false;
+	const filename = "/proc/" + pid + "/stat";
+	function zombieStart() {
+		const row = readFileSync(filename, "utf8");
+		const end = row.lastIndexOf(") ");
+		if (!row.startsWith(pid + " (") || end < 0) return;
+		const fields = row.slice(end + 2).trim().split(/\s+/u);
+		if (fields[0] === "Z" && /^\d+$/u.test(fields[19])) return fields[19];
+	}
+	try {
+		const start = zombieStart();
+		if (!start) return false;
+		const status = "/proc/self/status";
+		const proc = lstatSync("/proc");
+		if (!proc.isDirectory() || statfsSync("/proc").type !== 40864 || lstatSync(filename).dev !== proc.dev || lstatSync(status).dev !== proc.dev) return false;
+		return /^NSpid:[ \t]*(.*)$/mu.exec(readFileSync(status, "utf8"))?.[1].trim() === String(process.pid) && zombieStart() === start;
+	} catch {
+		return false;
+	}
+}
 function plainFile(filename, maximum = 65536) {
 	const full = path.resolve(filename);
 	if (realpathSync(full) !== full) fail$2("SETUP_PATH_UNSAFE");
@@ -288,13 +315,7 @@ function autoUpdateControl(home, installation, history) {
 		return result;
 	}
 	function dead(owner) {
-		if (!owner) return false;
-		try {
-			process.kill(owner.pid, 0);
-			return false;
-		} catch (error) {
-			return error.code === "ESRCH";
-		}
+		return updateOwnerExited(owner?.pid);
 	}
 	function status() {
 		const current = snapshot(lockFile);
@@ -339,15 +360,16 @@ function autoUpdateControl(home, installation, history) {
 		if (lock?.owner) return dead(lock.owner);
 		return lock?.empty && present(policyFile) && lstatSync(policyFile, { bigint: true }).mtimeNs > lock.ctime;
 	}
-	function claim(revision) {
+	function claim(revision, interruptedOwner) {
 		physicalDirectory(root, true, true);
 		const token = {
 			pid: process.pid,
 			at: Date.now(),
 			nonce: randomUUID()
 		};
-		if (!publish(lockFile, token)) {
+		if (interruptedOwner || !publish(lockFile, token)) {
 			const old = snapshot(lockFile);
+			if (interruptedOwner && (old?.owner?.nonce !== interruptedOwner.nonce || old.owner.pid !== interruptedOwner.pid)) return;
 			if (!recoverable(old)) return;
 			const guard = lockFile + ".recover";
 			if (!publish(guard, token)) {
@@ -371,6 +393,7 @@ function autoUpdateControl(home, installation, history) {
 				const current = snapshot(lockFile);
 				if (!current || current.dev !== old.dev || current.ino !== old.ino || current.owner?.nonce !== old.owner?.nonce || !recoverable(current)) return;
 				const last = read(resultFile);
+				if (interruptedOwner && (last?.state !== "applying" || last.nonce !== interruptedOwner.nonce)) return;
 				if (last?.state === "applying" && (!current.owner || last.nonce === current.owner.nonce)) write(resultFile, {
 					...last,
 					revision,
@@ -433,6 +456,13 @@ function autoUpdateControl(home, installation, history) {
 			if (snapshot(switching)?.owner?.nonce === writer.owner.nonce) fail$2("SETUP_UPGRADE_RECOVERY_REQUIRED");
 		}
 		return true;
+	}
+	function finishInterruptedUpdate(pid) {
+		if (!Number.isSafeInteger(pid) || pid <= 0) return;
+		const writer = snapshot(switching);
+		if (writer?.owner?.pid === pid) retireDeadWriter(writer);
+		const worker = snapshot(lockFile)?.owner;
+		if (worker?.pid === pid) claim(policy().revision, worker)?.close();
 	}
 	async function enterBusiness({ immutable = false } = {}) {
 		physicalDirectory(readers, true, true);
@@ -509,6 +539,7 @@ function autoUpdateControl(home, installation, history) {
 		claim,
 		enterBusiness,
 		beginSwitch,
+		finishInterruptedUpdate,
 		schedule,
 		record: (result) => write(resultFile, result)
 	};
@@ -1510,19 +1541,12 @@ function recoverSkillUpgrade(receiptFile, { home = homedir(), plainFile: plainFi
 			fail$1("SETUP_UPGRADE_BUSY");
 		}
 		if (!Number.isSafeInteger(owner?.pid) || owner.pid < 1) fail$1("SETUP_UPGRADE_BUSY");
-		try {
-			process.kill(owner.pid, 0);
-		} catch (error) {
-			if (error.code === "ESRCH") {
-				const originalOwner = allowUpgradeOwner && stat.dev === receipt.lock?.dev && stat.ino === receipt.lock.ino && owner.pid === receipt.lock.pid;
-				if (stat.isSymbolicLink() || !(originalOwner || previousRecovery(owner, stat))) fail$1("SETUP_UPGRADE_RECOVERY_CHANGED");
-				const still = lstatSync(file);
-				if (still.dev !== stat.dev || still.ino !== stat.ino) fail$1("SETUP_UPGRADE_RECOVERY_CHANGED");
-				rmSync(file);
-				return;
-			}
-		}
-		fail$1("SETUP_UPGRADE_BUSY");
+		if (!updateOwnerExited(owner.pid)) fail$1("SETUP_UPGRADE_BUSY");
+		const originalOwner = allowUpgradeOwner && stat.dev === receipt.lock?.dev && stat.ino === receipt.lock.ino && owner.pid === receipt.lock.pid;
+		if (stat.isSymbolicLink() || !(originalOwner || previousRecovery(owner, stat))) fail$1("SETUP_UPGRADE_RECOVERY_CHANGED");
+		const still = lstatSync(file);
+		if (still.dev !== stat.dev || still.ino !== stat.ino) fail$1("SETUP_UPGRADE_RECOVERY_CHANGED");
+		rmSync(file);
 	}
 	function acquire(file) {
 		try {
@@ -1568,10 +1592,15 @@ function recoverSkillUpgrade(receiptFile, { home = homedir(), plainFile: plainFi
 				throw error;
 			}
 		};
-		if (matches(receipt.root, receipt.old)) return {
-			state: "restored",
-			changed: false
+		const restored = (changed) => {
+			if (process.platform === "linux") autoUpdateControl(home, receipt.root).finishInterruptedUpdate(receipt.lock?.pid);
+			return {
+				state: "restored",
+				changed,
+				...changed ? { reloadRequired: true } : {}
+			};
 		};
+		if (matches(receipt.root, receipt.old)) return restored(false);
 		if (receipt.schemaVersion === 2) {
 			const stat = lstatSync(receipt.root);
 			if (stat.isSymbolicLink() || stat.dev !== receipt.old.dev || stat.ino !== receipt.old.ino || !matches(receipt.backup, {
@@ -1619,11 +1648,7 @@ function recoverSkillUpgrade(receiptFile, { home = homedir(), plainFile: plainFi
 			publishFiles(receipt.root, current, old, physicalDirectory$1, checkpoint);
 			if (!matches(receipt.root, receipt.old)) fail$1("SETUP_UPGRADE_RECOVERY_CHANGED");
 			rmSync(manifest);
-			return {
-				state: "restored",
-				changed: true,
-				reloadRequired: true
-			};
+			return restored(true);
 		}
 		if (!matches(receipt.backup, receipt.old)) fail$1("SETUP_UPGRADE_RECOVERY_CHANGED");
 		let current;
@@ -1637,11 +1662,7 @@ function recoverSkillUpgrade(receiptFile, { home = homedir(), plainFile: plainFi
 			renameSync(receipt.root, path.join(receipt.parent, ".jiguang-skill-recovered-new-" + randomUUID()));
 		}
 		renameSync(receipt.backup, receipt.root);
-		return {
-			state: "restored",
-			changed: true,
-			reloadRequired: true
-		};
+		return restored(true);
 	} finally {
 		try {
 			release(lock, fd, identity);

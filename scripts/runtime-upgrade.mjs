@@ -18,7 +18,7 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { pathToFileURL } from "node:url";
 import {
-  patchEligible, autoUpdateControl, updateHint, verifyReleasePackage,
+  patchEligible, autoUpdateControl, updateHint, verifyReleasePackage, updateOwnerExited,
   plainFile as readRuntimeFile,
   physicalDirectory as runtimeDirectory,
 } from "./runtime-files.mjs";
@@ -982,18 +982,14 @@ export function recoverSkillUpgrade(
     try { owner = JSON.parse(plainFile(file, 1024)); }
     catch { fail("SETUP_UPGRADE_BUSY"); }
     if (!Number.isSafeInteger(owner?.pid) || owner.pid < 1) fail("SETUP_UPGRADE_BUSY");
-    try { process.kill(owner.pid, 0); }
-    catch (error) { if (error.code === "ESRCH") {
-      const originalOwner = allowUpgradeOwner && stat.dev === receipt.lock?.dev &&
-        stat.ino === receipt.lock.ino && owner.pid === receipt.lock.pid;
-      if (stat.isSymbolicLink() || !(originalOwner || previousRecovery(owner, stat)))
-        fail("SETUP_UPGRADE_RECOVERY_CHANGED");
-      const still = lstatSync(file);
-      if (still.dev !== stat.dev || still.ino !== stat.ino) fail("SETUP_UPGRADE_RECOVERY_CHANGED");
-      rmSync(file);
-      return;
-    } }
-    fail("SETUP_UPGRADE_BUSY");
+    if (!updateOwnerExited(owner.pid)) fail("SETUP_UPGRADE_BUSY");
+    const originalOwner = allowUpgradeOwner && stat.dev === receipt.lock?.dev &&
+      stat.ino === receipt.lock.ino && owner.pid === receipt.lock.pid;
+    if (stat.isSymbolicLink() || !(originalOwner || previousRecovery(owner, stat)))
+      fail("SETUP_UPGRADE_RECOVERY_CHANGED");
+    const still = lstatSync(file);
+    if (still.dev !== stat.dev || still.ino !== stat.ino) fail("SETUP_UPGRADE_RECOVERY_CHANGED");
+    rmSync(file);
   }
   function acquire(file) {
     try { return openSync(file,"wx",0o600); } catch { fail("SETUP_UPGRADE_BUSY"); }
@@ -1050,8 +1046,13 @@ export function recoverSkillUpgrade(
         throw error;
       }
     };
-    if (matches(receipt.root, receipt.old))
-      return { state: "restored", changed: false };
+    // 旧入口可能无法识别僵尸进程。原树已核实恢复后，收尾收据持有者的发布锁和更新状态。
+    const restored = (changed) => {
+      if (process.platform === "linux")
+        autoUpdateControl(home, receipt.root).finishInterruptedUpdate(receipt.lock?.pid);
+      return { state: "restored", changed, ...(changed ? {reloadRequired:true} : {}) };
+    };
+    if (matches(receipt.root, receipt.old)) return restored(false);
     if(receipt.schemaVersion===2) {
       const stat=lstatSync(receipt.root);
       if(stat.isSymbolicLink() || stat.dev!==receipt.old.dev || stat.ino!==receipt.old.ino ||
@@ -1086,7 +1087,7 @@ export function recoverSkillUpgrade(
       publishFiles(receipt.root,current,old,physicalDirectory,checkpoint);
       if(!matches(receipt.root,receipt.old))fail("SETUP_UPGRADE_RECOVERY_CHANGED");
       rmSync(manifest);
-      return {state:"restored",changed:true,reloadRequired:true};
+      return restored(true);
     }
     if (!matches(receipt.backup, receipt.old))
       fail("SETUP_UPGRADE_RECOVERY_CHANGED");
@@ -1108,7 +1109,7 @@ export function recoverSkillUpgrade(
       );
     }
     renameSync(receipt.backup, receipt.root);
-    return { state: "restored", changed: true, reloadRequired: true };
+    return restored(true);
   } finally {
     try {
       release(lock, fd, identity);
