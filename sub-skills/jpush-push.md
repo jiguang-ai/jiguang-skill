@@ -2,7 +2,7 @@
 
 查询、诊断意图不是发送授权。任何默认或自定义推送均先调用 `jiguang-cli jpush push send` 生成摘要；参数调用不会发送。不得为了省一步自动确认。
 
-1. 复用用户提供的AppKey与单个RID，不支持广播、标签、别名、批量。messageType为notification或custom，默认notification；title/content省略使用“推送验证”和“这是一条测试通知”。
+1. 复用用户提供的AppKey与单个RID，不支持广播、标签、别名、批量。messageType为notification或custom，默认notification；未提供的标题或正文分别使用默认值“设备通知”和“这是一条来自极光的设备通知。”，以实际返回的摘要为准。
 2. 默认平台all，仅Android、iOS、Harmony；显式平台优先，不包含QuickApp。网关逐平台核验原有权限，不因RID只有一个就跳过平台权限；缺权限时请用户选择真实目标平台，不自动降级权限或平台。
 3. 默认Android/Harmony强制极光通道，不随VIP改变。iOS通知默认开发APNs，生产须显式iosEnvironment=production / --ios-environment production；与CLI QA/PRO运行环境不同。纯自定义iOS生产组合仍不支持。
 4. 厂商能力读取[厂商参数与消息协议](../reference/vendor-push.md)。只有明确的、适用于本次消息类型的下发策略才启用对应厂商参数；只填channel_id、category、模板或错用另一消息类型策略不能切通道。遇到inactiveVendors先提示补充策略；用户确认默认规则时仍走极光，不擅自启用厂商。

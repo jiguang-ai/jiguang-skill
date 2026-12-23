@@ -36,7 +36,11 @@ function trustedChain(target, anchor, platform) {
   while (true) {
     const stat = lstatSync(current);
     if (stat.isSymbolicLink() || (!stat.isFile() && !stat.isDirectory()) || realpathSync(current) !== current) throw new Error("NPM_UNAVAILABLE");
-    if (platform !== "win32" && ((stat.mode & 0o022) !== 0 || (stat.uid !== 0 && stat.uid !== process.getuid?.()))) throw new Error("NPM_UNAVAILABLE");
+    if (platform !== "win32" && ((stat.mode & 0o022) !== 0 || (stat.uid !== 0 && stat.uid !== process.getuid?.()))) {
+      throw Object.assign(new Error("NPM_UNAVAILABLE"), {
+        permission: { path: current, mode: (stat.mode & 0o7777).toString(8).padStart(4, "0"), source: "npm" },
+      });
+    }
     if (current === anchor) break;
     current = path.dirname(current);
   }
@@ -68,13 +72,16 @@ export function validateNpmCandidate(candidate, platform) {
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
     if (manifest?.name !== "npm" || typeof manifest.version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/u.test(manifest.version) || manifest.bin?.npm !== "bin/npm-cli.js") throw new Error("NPM_UNAVAILABLE");
     return cli;
-  } catch { throw new Error("NPM_UNAVAILABLE"); }
+  } catch (error) {
+    if (error.message === "NPM_UNAVAILABLE") throw error;
+    throw new Error("NPM_UNAVAILABLE", { cause: error });
+  }
 }
 
-/** 返回受信安装位置中的 npm 脚本；缺失或不安全只返回稳定错误码。 */
-export function resolveNpmCli() {
+/** 返回受信安装位置中的 npm 脚本；缺失或不安全保留稳定错误码，权限问题另附诊断字段。 */
+export function resolveNpmCli(node = process.execPath) {
   let executable;
-  try { executable = realpathSync(process.execPath); } catch { throw new Error("NPM_UNAVAILABLE"); }
+  try { executable = realpathSync(node); } catch { throw new Error("NPM_UNAVAILABLE"); }
   for (const candidate of npmCandidates(executable, process.platform)) {
     const cli = validateNpmCandidate(candidate, process.platform);
     if (cli) return cli;
