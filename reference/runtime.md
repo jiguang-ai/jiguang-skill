@@ -27,6 +27,8 @@ node "<Skill目录>/scripts/runtime.mjs" check
 
 仅阅读说明、回答已有证据充分的咨询，无需为展示能力先安装。运行时就绪不代表已登录或业务调用成功。
 
+如果输出包含 `permission`，其中的 `path` 和八进制 `mode` 指出被拒绝的位置，`source` 标明是已有 CLI（`existing-cli`）还是 npm（`npm`）。例如，Homebrew 的 `lib` 目录为 `0775` 时，Skill 会拒绝复用其下的全局 CLI。此时若 `check` 返回 `needs-install`，可继续按下节准备私有运行时。如果 npm 也因权限被拒绝，可在当前用户独享的目录安装受支持的 Node.js 和配套 npm，用该 Node 的完整路径重新运行 `check`。校验从当前 Node 的安装位置及固定系统位置查找 npm，仅调整 npm 的 PATH 无法指定候选。私有安装无需修改 Homebrew 权限。对于正式发行 ZIP，按归档 README 的 Apple Silicon Homebrew 步骤校验并解包官方 Node/npm；即使 Homebrew 下的 Node/npm 不能作为受信运行时，也可使用私有 Node 准备已批准的本地双包。
+
 ## 2. 按授权补装并复验
 
 将 check 返回的本次 approvalHash 原样用于安装；它绑定具体安装计划，不是账号凭证：
@@ -41,6 +43,8 @@ node "<Skill目录>/scripts/runtime.mjs" check
 公共安装能力以随包元数据为准。缺包或版本不存在时明确报错，不降级、换源或自动重试。需要本地包时，在 check 与 install 中均传 `--bundle "<官方完整交付目录>"`；该目录须包含 release-manifest.json 和 packages，不是 Skill ZIP 或版本父目录。版本或来源变化后重新检查并按新计划授权。
 
 失败保留原运行时；并发或锁错误不自行删除未知目录。SETUP_HOST_PRODUCT_INVALID 表示现有宿主产品异常，先处理实际报告的问题，不绕过校验。
+
+只读会话无法写入升级协调目录时，已安装且通过校验的私有版本可以运行 `jpush knowledge search --mode local` 和 `jpush knowledge status`。其它需要读者锁的调用返回 `SETUP_STATE_NOT_WRITABLE`，`requiredDirectory` 指向 `~/.jiguang-cli/state/auto-update`。
 
 ### 私有运行时与单独安装 CLI
 
@@ -59,7 +63,11 @@ node "<Skill目录>/scripts/runtime.mjs" check
 
 全局安装会执行随包 Skill 初始化并按原规则处理 Agent 入口；已有商店或独立来源冲突时遵循来源保护，不强行覆盖。全局目录不可写时沿用上面的私有补装方式，不自动使用 sudo。
 
+在 Apple Silicon Mac 上，通过正式 npm 安装上述配套双包时，如果 Homebrew 的 `lib` 目录允许组写，安装程序会在切换 Codex 受管入口前优先复用可信私有运行时。缺少可信 Node/npm 时，才下载并核对固定版本的 Node.js 官方归档，再用私有工具安装并校验同版 CLI 和 JPush。验证通过后重开 Codex 会话并运行 `check`。失败会报出具体原因并保留已有 Skill 入口。Homebrew 权限和 Codex 的独立 Skill 选择保持原样。
+
 后续单独安装 CLI 不会删除私有运行时。Skill 优先复用 PATH 中版本符合声明且校验通过的 CLI 和产品包，否则保留私有运行时；明确的产品或环境冲突按错误处理，不保证总能回退。当前匹配配套版本，不是发现更高版本就自动切换。
+
+全局 npm 安装成功后，最近一次完成的共享 Skill 安装和各 Agent 连接结果可查看 `~/.jiguang-cli/state/skill-bootstrap.json`。以当前状态为准时运行 `jiguang-cli doctor --json`。遇到来源锁阻断，先等正在运行的安装或同步完成。旧版留下的空锁没有可核验的持有者，需在确认没有来源写入并防止旧进程重新进入的维护窗口内按授权隔离，再运行受管来源同步。
 
 ## 3. 执行命令
 
@@ -125,3 +133,7 @@ node "<recoveryProgram的实际路径>" --recover "<recoveryReceipt的实际路�
 自动更新遇到临时网络故障时，`auto-update status` 可查看上次检查原因和下次重试时间。自动检查退避一分钟。检测到本地修改时，请先备份修改并恢复原渠道的文件，再执行 `auto-update enable`。旧版空锁会提示核对安装状态，确认原操作结束后可执行 `auto-update enable`、`auto-update run` 恢复。
 
 CLI 与受管 Skill 共用已经发布的运行时，独立安装保留私有运行时与旧目录。对于已激活新运行时且另设 npm 产品目录的安装，可用物理 CLI 的 `upgrade --dry-run` 核对原安装计划，再按提示手动应用。
+
+先从可信 CLI 运行 `jiguang-cli storage migrate --check --json`，只观察旧存储及新布局，不打开密钥库或发送遥测。若报告需要迁移，先停止旧版 CLI、其它配套宿主和后台发送进程，再运行 `jiguang-cli storage migrate --yes --json`。密钥库不可用时暂停遥测落盘，原有数据保留。回退到不能读取加密遥测的旧版时使用隔离的数据目录。
+
+正式本地发行包的私有安装计划可写入两套内置受管 Skill 的共享缓存。通过校验后，同一个受管入口会读到新版本，原候选仍供原版本使用。独立或商店来源仍由用户选择。

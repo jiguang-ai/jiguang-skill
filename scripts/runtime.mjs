@@ -1,11 +1,12 @@
 // jiguang-standalone-runtime-v1
-// 0.1.4
+// 0.1.5
 import "node:module";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statfsSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { URL, fileURLToPath, pathToFileURL } from "node:url";
 import { Buffer as Buffer$1 } from "node:buffer";
 import { setTimeout } from "node:timers/promises";
@@ -64,7 +65,11 @@ function trustedChain(target, anchor, platform) {
 	while (true) {
 		const stat = lstatSync(current);
 		if (stat.isSymbolicLink() || !stat.isFile() && !stat.isDirectory() || realpathSync(current) !== current) throw new Error("NPM_UNAVAILABLE");
-		if (platform !== "win32" && ((stat.mode & 18) !== 0 || stat.uid !== 0 && stat.uid !== process.getuid?.())) throw new Error("NPM_UNAVAILABLE");
+		if (platform !== "win32" && ((stat.mode & 18) !== 0 || stat.uid !== 0 && stat.uid !== process.getuid?.())) throw Object.assign(/* @__PURE__ */ new Error("NPM_UNAVAILABLE"), { permission: {
+			path: current,
+			mode: (stat.mode & 4095).toString(8).padStart(4, "0"),
+			source: "npm"
+		} });
 		if (current === anchor) break;
 		current = path.dirname(current);
 	}
@@ -97,15 +102,16 @@ function validateNpmCandidate(candidate, platform) {
 		const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
 		if (manifest?.name !== "npm" || typeof manifest.version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/u.test(manifest.version) || manifest.bin?.npm !== "bin/npm-cli.js") throw new Error("NPM_UNAVAILABLE");
 		return cli;
-	} catch {
-		throw new Error("NPM_UNAVAILABLE");
+	} catch (error) {
+		if (error.message === "NPM_UNAVAILABLE") throw error;
+		throw new Error("NPM_UNAVAILABLE", { cause: error });
 	}
 }
-/** 返回受信安装位置中的 npm 脚本；缺失或不安全只返回稳定错误码。 */
-function resolveNpmCli() {
+/** 返回受信安装位置中的 npm 脚本；缺失或不安全保留稳定错误码，权限问题另附诊断字段。 */
+function resolveNpmCli(node = process.execPath) {
 	let executable;
 	try {
-		executable = realpathSync(process.execPath);
+		executable = realpathSync(node);
 	} catch {
 		throw new Error("NPM_UNAVAILABLE");
 	}
@@ -186,10 +192,130 @@ function physicalDirectory(directory, create = false, privateMode = false) {
 		}
 		const stat = lstatSync(current);
 		if (!stat.isDirectory() || stat.isSymbolicLink() || realpathSync(current) !== current) fail$2("SETUP_PATH_UNSAFE");
-		if (process.platform !== "win32" && (stat.uid !== 0 && stat.uid !== process.getuid?.() || (stat.mode & 18) !== 0 && !(stat.uid === 0 && (stat.mode & 512) !== 0))) fail$2("SETUP_PERMISSION_INVALID");
-		if (current === target && process.platform !== "win32" && (stat.uid !== 0 && stat.uid !== process.getuid?.() || (stat.mode & 18) !== 0 || privateMode && (stat.uid !== process.getuid?.() || (stat.mode & 63) !== 0))) fail$2("SETUP_PERMISSION_INVALID");
+		const rejectPermission = () => {
+			throw Object.assign(Error("SETUP_PERMISSION_INVALID"), { permission: {
+				path: current,
+				mode: (stat.mode & 4095).toString(8).padStart(4, "0")
+			} });
+		};
+		if (process.platform !== "win32" && (stat.uid !== 0 && stat.uid !== process.getuid?.() || (stat.mode & 18) !== 0 && !(stat.uid === 0 && (stat.mode & 512) !== 0))) rejectPermission();
+		if (current === target && process.platform !== "win32" && (stat.uid !== 0 && stat.uid !== process.getuid?.() || (stat.mode & 18) !== 0 || privateMode && (stat.uid !== process.getuid?.() || (stat.mode & 63) !== 0))) rejectPermission();
 	}
 	return true;
+}
+const officialNodeVersion = "v26.15.1";
+const nodeDistribution = "node-v26.15.1-darwin-arm64";
+const nodeArchiveDigest = "6c0bb15defe2f5ce840456c1fbb47a9e53a5783ae6a6da0014b73bb81f0d2d20";
+const nodeArchiveLimit = 41943040;
+function trustedNodeExecutable(executable) {
+	const file = lstatSync(executable);
+	if (!physicalDirectory(path.dirname(executable)) || !file.isFile() || file.nlink !== 1 || realpathSync(executable) !== executable || (file.mode & 18) !== 0 || file.uid !== 0 && file.uid !== process.getuid?.()) fail$2("SETUP_NODE_UNTRUSTED");
+	return executable;
+}
+const nodeHome = (home) => path.join(home, ".jiguang-cli", "data", "skill-node");
+const officialNode = (home) => path.join(nodeHome(home), nodeDistribution, "bin", "node");
+const runtimeNodeVersion = (home, executable) => executable === officialNode(home) ? officialNodeVersion : process.version;
+function cachedRuntimeNode(home) {
+	if (process.platform !== "darwin" || process.arch !== "arm64") return;
+	const root = nodeHome(home), release = path.join(root, nodeDistribution);
+	if (!present(release)) return;
+	if (!physicalDirectory(root, false, true) || !physicalDirectory(release)) fail$2("SETUP_NODE_UNTRUSTED");
+	const node = trustedNodeExecutable(officialNode(home));
+	if (!plainFile(path.join(release, ".jiguang-node-provenance"), 256).equals(nodeProof(node))) fail$2("SETUP_NODE_UNTRUSTED");
+	return node;
+}
+function nodeProof(node) {
+	const stat = lstatSync(node, { bigint: true });
+	return Buffer$1.from([
+		nodeArchiveDigest,
+		stat.dev,
+		stat.ino,
+		stat.size,
+		stat.ctimeNs
+	].join("\n") + "\n");
+}
+/** 只有已获授权的全局双包引导可以调用。结果在私有根内单次原子就位。 */
+async function prepareRuntimeNode(home) {
+	const current = cachedRuntimeNode(home);
+	if (current) return current;
+	if (process.platform !== "darwin" || process.arch !== "arm64") fail$2("SETUP_NODE_UNSUPPORTED");
+	if (process.env.npm_config_offline === "true") fail$2("SETUP_NODE_DOWNLOAD_OFFLINE");
+	const root = nodeHome(home);
+	physicalDirectory(root, true, true);
+	const identity = lstatSync(root);
+	const staging = mkdtempSync(path.join(root, ".staging-"));
+	const stageIdentity = lstatSync(staging);
+	const destination = path.join(root, nodeDistribution);
+	try {
+		const archive = path.join(staging, nodeDistribution + ".tar.xz");
+		let response;
+		try {
+			response = await globalThis.fetch("https://nodejs.org/dist/v26.15.1/" + nodeDistribution + ".tar.xz", {
+				redirect: "error",
+				signal: globalThis.AbortSignal.timeout(9e4)
+			});
+		} catch {
+			fail$2("SETUP_NODE_DOWNLOAD_UNAVAILABLE");
+		}
+		if (!response.ok || response.redirected || !response.body || Number(response.headers.get("content-length")) > nodeArchiveLimit) {
+			await response.body?.cancel().catch(() => void 0);
+			fail$2("SETUP_NODE_DOWNLOAD_UNAVAILABLE");
+		}
+		const hash = createHash("sha256");
+		const handle = openSync(archive, "wx", 384);
+		let size = 0;
+		try {
+			for await (const chunk of response.body) {
+				size += chunk.byteLength;
+				if (size > nodeArchiveLimit) fail$2("SETUP_NODE_DOWNLOAD_INVALID");
+				hash.update(chunk);
+				writeFileSync(handle, chunk);
+			}
+		} catch (error) {
+			if (error.message === "SETUP_NODE_DOWNLOAD_INVALID") throw error;
+			fail$2("SETUP_NODE_DOWNLOAD_UNAVAILABLE");
+		} finally {
+			closeSync(handle);
+		}
+		if (!size || hash.digest("hex") !== "6c0bb15defe2f5ce840456c1fbb47a9e53a5783ae6a6da0014b73bb81f0d2d20") fail$2("SETUP_NODE_DOWNLOAD_INVALID");
+		if (spawnSync("/usr/bin/tar", [
+			"-xJf",
+			archive,
+			"-C",
+			staging
+		], {
+			env: { PATH: "/usr/bin:/bin" },
+			stdio: "ignore",
+			timeout: 3e4
+		}).status !== 0) fail$2("SETUP_NODE_EXTRACTION_FAILED");
+		const extracted = path.join(staging, nodeDistribution);
+		const node = trustedNodeExecutable(path.join(extracted, "bin", "node"));
+		const version = spawnSync(node, ["--version"], {
+			env: { PATH: "/usr/bin:/bin" },
+			encoding: "utf8",
+			timeout: 1e4
+		});
+		if (version.status !== 0 || version.stdout.trim() !== "v26.15.1") fail$2("SETUP_NODE_EXTRACTION_FAILED");
+		writeFileSync(path.join(extracted, ".jiguang-node-provenance"), nodeProof(node), {
+			mode: 384,
+			flag: "wx"
+		});
+		const beforeCommit = lstatSync(root);
+		if (beforeCommit.dev !== identity.dev || beforeCommit.ino !== identity.ino || !physicalDirectory(root, false, true)) fail$2("SETUP_PATH_CHANGED");
+		try {
+			renameSync(extracted, destination);
+		} catch (error) {
+			if (!["EEXIST", "ENOTEMPTY"].includes(error.code) || !cachedRuntimeNode(home)) throw error;
+		}
+		return cachedRuntimeNode(home);
+	} finally {
+		const parent = lstatSync(root, { throwIfNoEntry: false });
+		const stage = lstatSync(staging, { throwIfNoEntry: false });
+		if (parent?.dev === identity.dev && parent.ino === identity.ino && stage?.dev === stageIdentity.dev && stage.ino === stageIdentity.ino) rmSync(staging, {
+			recursive: true,
+			force: true
+		});
+	}
 }
 function patchEligible(current, target, channel) {
 	const stable = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
@@ -215,7 +341,7 @@ function updateHint(reason) {
 		case "UPGRADE_LOCK_OWNER_UNKNOWN": return "无法确认更新锁归属。请核对安装目录和正在运行的更新进程。";
 	}
 }
-function autoUpdateControl(home, installation, history) {
+function autoUpdateControl(home, installation, history, executable = process.execPath) {
 	const root = path.join(home, ".jiguang-cli", "state", "auto-update");
 	const key = createHash("sha256").update(installation).digest("hex");
 	const policyFile = path.join(root, "policy.json");
@@ -464,12 +590,24 @@ function autoUpdateControl(home, installation, history) {
 		const worker = snapshot(lockFile)?.owner;
 		if (worker?.pid === pid) claim(policy().revision, worker)?.close();
 	}
+	function businessStateAccess(operation) {
+		try {
+			return operation();
+		} catch (error) {
+			if (![
+				"EACCES",
+				"EPERM",
+				"EROFS"
+			].includes(error.code)) throw error;
+			throw Object.assign(/* @__PURE__ */ new Error("SETUP_STATE_NOT_WRITABLE"), { requiredDirectory: "~/.jiguang-cli/state/auto-update" });
+		}
+	}
 	async function enterBusiness({ immutable = false } = {}) {
-		physicalDirectory(readers, true, true);
+		businessStateAccess(() => physicalDirectory(readers, true, true));
 		const owner = useToken();
 		const file = path.join(readers, owner.nonce);
 		for (;;) {
-			if (!publish(file, owner)) fail$2("SETUP_UPGRADE_BUSY");
+			if (!businessStateAccess(() => publish(file, owner))) fail$2("SETUP_UPGRADE_BUSY");
 			const writer = snapshot(switching);
 			if (!writer) return () => release(file, owner.nonce);
 			release(file, owner.nonce);
@@ -519,7 +657,7 @@ function autoUpdateControl(home, installation, history) {
 				"needs-channel-update"
 			].includes(last.state) && Date.now() >= last.at && Date.now() - last.at < 864e5) return;
 		}
-		const child = spawn(process.execPath, [
+		const child = spawn(executable, [
 			entry,
 			...args,
 			current.revision
@@ -1823,7 +1961,8 @@ function releaseBundle(directory, metadata) {
 		root,
 		manifestDigest: hash(manifestBytes),
 		files,
-		buildTarget: manifest.buildTarget ?? "release"
+		buildTarget: manifest.buildTarget ?? "release",
+		activateBundledSkills: manifest.buildTarget === "release" && manifest.checksumScope === "cli-archive"
 	};
 }
 function npmIdentity(filename) {
@@ -1852,6 +1991,36 @@ function reuseHealth(args) {
 		"knowledge search"
 	].includes(args.slice(1, 3).join(" "));
 }
+/** 只有严格解析为本地查询的命令可在无法发布读者锁时退回私有版本。 */
+function offlineKnowledge(args) {
+	const [product, family, command, ...flags] = args;
+	if (product !== "jpush" || family !== "knowledge" || !["search", "status"].includes(command)) return false;
+	const common = {
+		config: { type: "string" },
+		"cache-dir": { type: "string" },
+		json: { type: "boolean" }
+	};
+	const options = command === "status" ? common : {
+		...common,
+		query: { type: "string" },
+		platform: { type: "string" },
+		category: { type: "string" },
+		mode: { type: "string" },
+		"rule-id": { type: "string" },
+		limit: { type: "string" }
+	};
+	try {
+		const pretty = flags.at(-2) === "--json" && flags.at(-1) === "--pretty";
+		const { values, tokens } = parseArgs({
+			args: pretty ? flags.slice(0, -1) : flags,
+			options,
+			tokens: true
+		});
+		return command === "status" || values.mode === "local" && tokens.filter((token) => token.kind === "option" && token.name === "mode").length === 1;
+	} catch {
+		return false;
+	}
+}
 function skipUpdateReminder(args) {
 	if (args.includes("--confirm") || args.includes("--offline")) return true;
 	const [command, action, leaf] = args;
@@ -1866,8 +2035,8 @@ function skipUpdateReminder(args) {
 	].includes(action) || action === "knowledge" && leaf === "status") return true;
 	return action === "knowledge" && leaf === "search" && args.some((word, index) => word === "--mode=local" || word === "--mode" && args[index + 1] === "local");
 }
-function capture(entry, args, environment, cwd, timeout = 12e4) {
-	const child = spawnSync(process.execPath, [entry, ...args], {
+function capture(entry, args, environment, cwd, timeout = 12e4, executable = process.execPath) {
+	const child = spawnSync(executable, [entry, ...args], {
 		encoding: "utf8",
 		env: environment,
 		cwd,
@@ -1920,11 +2089,56 @@ function enteredManagedAlias(entry) {
 	const { ownedVersion, pointer } = managedIdentity(root, metadata, path.resolve(location));
 	return Boolean(pointer && pointer.previous === metadata.cliVersion && ownedVersion(pointer.current) && realpathSync(entry) === path.join(root, pointer.current, "scripts", "runtime.mjs"));
 }
+/** 全局双包安装复用既有私有运行时；缺失时只准备同一正式制品。 */
+async function prepareInstalledPrivateRuntime(seals) {
+	const home = homedir();
+	const verifyPrivate = (found) => {
+		for (const [directory, digest] of [[found.directory, seals.cli], [found.productDirectory, seals.jpush]]) {
+			verifyReleasePackage(directory);
+			if (JSON.parse(plainFile(path.join(directory, "package.json")).toString("utf8")).jiguangUpdateDigest !== digest) fail("SETUP_RUNTIME_CONTENT_CONFLICT");
+		}
+	};
+	const useNode = (node) => runtime({
+		home,
+		node,
+		candidates: () => [],
+		verifyPrivate
+	});
+	const cached = cachedRuntimeNode(home);
+	let local = cached;
+	if (!local) try {
+		local = trustedNodeExecutable(realpathSync(process.execPath));
+	} catch (error) {
+		if (!["SETUP_NODE_UNTRUSTED", "SETUP_PERMISSION_INVALID"].includes(error.message)) throw error;
+	}
+	let service, planned;
+	if (local) {
+		service = useNode(local);
+		try {
+			planned = service.check();
+		} catch (error) {
+			if (cached || error.message !== "NPM_UNAVAILABLE") throw error;
+		}
+	}
+	if (!planned) {
+		service = useNode(await prepareRuntimeNode(home));
+		planned = service.check();
+	}
+	const checked = planned.state === "needs-install" && planned.plan.source === "public-npm" ? service.install(planned.approvalHash) : planned;
+	if (checked.state !== "ready" || checked.route !== "private") fail(checked.code ?? "SETUP_PRIVATE_RUNTIME_REQUIRED");
+}
 /** 依赖注入只供隔离测试，命令行不能指定执行器或安装目标。 */
 function runtime(options = {}) {
 	const home = path.resolve(options.home ?? homedir()), environment = options.environment ?? process.env;
 	const metadata = options.metadata ?? readMetadata();
-	const execute = options.execute ?? capture, resolveNpm = options.resolveNpm ?? resolveNpmCli;
+	const skillRoot = options.skillDirectory ?? fileURLToPath(new URL("../", import.meta.url));
+	const managedRoot = path.join(home, ".jiguang-cli", "skills", "jiguang-skill");
+	const location = path.resolve(skillRoot);
+	const { ownedVersion, pointer } = managedIdentity(managedRoot, metadata, location);
+	const node = options.node ?? (pointer ? cachedRuntimeNode(home) : void 0) ?? process.execPath;
+	const nodeVersion = runtimeNodeVersion(home, node);
+	const execute = options.execute ?? ((entry, args, env, cwd, timeout) => capture(entry, args, env, cwd, timeout, node));
+	const resolveNpm = options.resolveNpm ?? (() => resolveNpmCli(node));
 	const candidates = options.candidates ?? (() => existingDirectories(environment, metadata));
 	const root = path.join(home, metadata.runtimeDirectory, "data", "skill-runtime");
 	const identity = `${metadata.cliVersion}-${process.platform}-${process.arch}`;
@@ -1942,8 +2156,12 @@ function runtime(options = {}) {
 	}
 	const profiles = /* @__PURE__ */ new Map(), buildTargets = /* @__PURE__ */ new Map();
 	const environmentOf = (entry) => profiles.get(entry);
-	const boundEnvironment = (entry) => ({
+	const launchEnvironment = (readOnly = false) => ({
 		...environment,
+		JIGUANG_SKILL_PRIVATE_PRODUCT: readOnly ? "1" : "0"
+	});
+	const boundEnvironment = (entry, readOnly = false) => ({
+		...launchEnvironment(readOnly),
 		JIGUANG_CLI_ENVIRONMENT: environmentOf(entry)
 	});
 	function activeHost(directory, version) {
@@ -1969,18 +2187,18 @@ function runtime(options = {}) {
 			launcher: physical.entry
 		};
 	}
-	function selected(warm = false) {
-		function verify(found, route) {
-			const { fingerprint, ...installed } = found;
-			const warnings = doctor(found.entry, warm ? fingerprint : void 0, found.prefix);
-			return {
-				...installed,
-				route,
-				buildTarget: buildTargets.get(found.entry),
-				environment: environmentOf(found.entry),
-				warnings
-			};
-		}
+	function verified(found, route, warm, readOnly = false) {
+		const { fingerprint, ...installed } = found;
+		const warnings = doctor(found.entry, warm ? fingerprint : void 0, found.prefix, readOnly);
+		return {
+			...installed,
+			route,
+			buildTarget: buildTargets.get(found.entry),
+			environment: environmentOf(found.entry),
+			warnings
+		};
+	}
+	function selected(warm = false, rejections = []) {
 		if (userProductConflict()) fail("SETUP_PRODUCT_CONFLICT");
 		for (const directory of candidates()) try {
 			const active = activeHost(directory, metadata.cliVersion);
@@ -1989,28 +2207,41 @@ function runtime(options = {}) {
 				const globalLauncher = process.platform === "win32" ? present(path.resolve(directory, "../../../jiguang-cli.cmd")) : path.basename(path.resolve(directory, "../../..")) === "lib";
 				const pkg = !active && globalLauncher ? JSON.parse(plainFile(path.join(directory, "package.json"))) : void 0;
 				const prefix = pkg?.jiguangManagedDispatch === 1 && pkg.exports?.["./runtime-generation"]?.default === "./dist/distribution/generation.js" ? ["__pinned-skill", metadata.cliVersion] : void 0;
-				return verify({
+				return verified({
 					...found,
 					launcher: active?.launcher ?? found.entry,
 					...prefix ? { prefix } : {}
-				}, "existing");
+				}, "existing", warm);
 			}
 		} catch (error) {
 			if (/^SETUP_ENVIRONMENT_/u.test(error.message)) throw error;
+			if (error.message === "SETUP_PERMISSION_INVALID" && error.permission && !rejections.length) {
+				error.permission.source = "existing-cli";
+				rejections.push(error);
+			}
 		}
+		return privateRuntime(warm);
+	}
+	function privateRuntime(warm, readOnly = false) {
 		if (!present(destination)) return void 0;
 		if (!physicalDirectory(destination)) return void 0;
 		const receipt = JSON.parse(plainFile(path.join(destination, "runtime-receipt.json")).toString("utf8"));
 		if (receipt.schemaVersion !== 1 || receipt.cliVersion !== metadata.cliVersion || receipt.productVersion !== metadata.productVersion || receipt.platform !== process.platform || receipt.arch !== process.arch) fail("SETUP_RECEIPT_INVALID");
 		const found = installation(path.join(destination, "node_modules", metadata.cliPackage), metadata, home);
 		if (!found) fail("SETUP_RUNTIME_INVALID");
+		options.verifyPrivate?.(found);
+		if (readOnly) {
+			if (found.productDirectory !== path.join(destination, "node_modules", "@jiguang_organization/product-jpush")) return void 0;
+			verifyReleasePackage(found.directory);
+			verifyReleasePackage(found.productDirectory);
+		}
 		return {
-			...verify(found, "private"),
+			...verified(found, "private", warm, readOnly),
 			installSource: receipt.source
 		};
 	}
 	function inspect(bundleDirectory, includeWarnings = false) {
-		const match = /^v(\d+)\.(\d+)\.(\d+)$/u.exec(process.version);
+		const match = /^v(\d+)\.(\d+)\.(\d+)$/u.exec(nodeVersion);
 		if (!match || Number(match[1]) < 20 || Number(match[1]) === 20 && Number(match[2]) < 19) fail("SETUP_NODE_UNSUPPORTED");
 		physicalDirectory(home);
 		if (userProductConflict()) return {
@@ -2018,7 +2249,8 @@ function runtime(options = {}) {
 			code: "SETUP_PRODUCT_CONFLICT",
 			next: "review-existing-product-before-install"
 		};
-		const found = selected();
+		const rejections = [];
+		const found = selected(false, rejections);
 		if (found) return {
 			state: "ready",
 			route: found.route,
@@ -2030,7 +2262,13 @@ function runtime(options = {}) {
 			...includeWarnings ? { warnings: found.warnings } : {}
 		};
 		if (present(destination)) fail("SETUP_RUNTIME_INVALID");
-		const npmState = npmIdentity(resolveNpm());
+		let npmState;
+		try {
+			npmState = npmIdentity(resolveNpm());
+		} catch (error) {
+			throw error.message === "NPM_UNAVAILABLE" ? rejections[0] ?? error : error;
+		}
+		const permission = rejections[0]?.permission;
 		const bundle = bundleDirectory ? releaseBundle(bundleDirectory, metadata) : void 0;
 		if (!bundle && !metadata.publicInstallEnabled) return {
 			state: "blocked",
@@ -2047,10 +2285,11 @@ function runtime(options = {}) {
 			productVersion: metadata.productVersion,
 			platform: process.platform,
 			arch: process.arch,
-			node: process.version,
+			node: nodeVersion,
 			npmVersion: npmState.version,
 			npmDigest: npmState.digest,
 			source: bundle ? "local-release" : "public-npm",
+			...bundle?.activateBundledSkills ? { managedSkills: "activate-bundled" } : {},
 			...bundle ? {
 				bundleDigest: bundle.manifestDigest,
 				packages: bundle.files.map(({ name, version, sha256 }) => ({
@@ -2078,7 +2317,8 @@ function runtime(options = {}) {
 		return {
 			state: "needs-install",
 			plan,
-			approvalHash: hash(json(plan))
+			approvalHash: hash(json(plan)),
+			...permission ? { permission } : {}
 		};
 	}
 	function healthKey(fingerprint, profile) {
@@ -2091,8 +2331,8 @@ function runtime(options = {}) {
 				home,
 				device: owner.dev,
 				inode: owner.ino,
-				node: process.version,
-				executable: realpathSync(process.execPath),
+				node: nodeVersion,
+				executable: realpathSync(node),
 				cli: metadata.cliVersion,
 				product: metadata.productVersion
 			}));
@@ -2132,13 +2372,13 @@ function runtime(options = {}) {
 			} catch {}
 		}
 	}
-	function doctor(entry, fingerprint, prefix = []) {
+	function doctor(entry, fingerprint, prefix = [], readOnly = false) {
 		const info = execute(entry, [
 			...prefix,
 			"config",
 			"show",
 			"--json"
-		], environment);
+		], launchEnvironment(readOnly));
 		let profile;
 		try {
 			profile = JSON.parse(info.stdout).data;
@@ -2158,7 +2398,7 @@ function runtime(options = {}) {
 			...prefix,
 			"doctor",
 			"--json"
-		], boundEnvironment(entry));
+		], boundEnvironment(entry, readOnly));
 		let payload;
 		try {
 			payload = JSON.parse(result.stdout);
@@ -2171,7 +2411,7 @@ function runtime(options = {}) {
 			2,
 			3
 		].includes(result.status) || !Array.isArray(checks) || !checks.some((check) => check.id === "product:jpush" && check.state === "passed") || checks.some((check) => ["node", "product:jpush"].includes(check.id) && check.state === "failed")) fail("SETUP_VERIFY_FAILED");
-		rememberHealth(key);
+		if (!readOnly) rememberHealth(key);
 		return checks.filter((check) => !check.id.startsWith("skill:") && !check.id.startsWith("agent:") && check.state !== "passed").map(({ id, state, code }) => ({
 			id,
 			state,
@@ -2267,6 +2507,7 @@ function runtime(options = {}) {
 			}
 			const found = installation(path.join(staging, "node_modules", metadata.cliPackage), metadata, home);
 			if (!found) fail("SETUP_VERIFY_FAILED");
+			options.verifyPrivate?.(found);
 			const warnings = doctor(found.entry);
 			if (buildTargets.get(found.entry) !== report.plan.buildTarget) fail("SETUP_ENVIRONMENT_MISMATCH");
 			writeFileSync(path.join(staging, "runtime-receipt.json"), json({
@@ -2281,12 +2522,30 @@ function runtime(options = {}) {
 				mode: 384,
 				flag: "wx"
 			});
+			const activate = report.plan.managedSkills === "activate-bundled";
+			if (activate) {
+				if (found.productDirectory !== path.join(staging, "node_modules", "@jiguang_organization/product-jpush")) fail("SETUP_PRODUCT_CONFLICT");
+				verifyReleasePackage(found.directory);
+				verifyReleasePackage(found.productDirectory);
+			}
+			if (activate) plainFile(path.join(found.directory, "dist", "bootstrap.js"));
 			rmSync(path.join(staging, ".packages"), {
 				recursive: true,
 				force: true
 			});
 			if (!rootUnchanged() || !ownStaging() || present(destination)) fail("SETUP_PATH_CHANGED");
 			renameSync(staging, destination);
+			if (activate) {
+				const bootstrap = path.join(destination, path.relative(staging, found.directory), "dist", "bootstrap.js");
+				const result = execute(bootstrap, ["--private-bundled-skills"], boundEnvironment(found.entry));
+				if (result.status !== 0) {
+					if (result.status === null || result.stdout.trim() === "SKILL_PRIVATE_RESTORE_FAILED") fail("SETUP_SKILL_RESTORE_FAILED");
+					const current = lstatSync(destination);
+					if (!rootUnchanged() || current.isSymbolicLink() || current.dev !== stagingIdentity.dev || current.ino !== stagingIdentity.ino || present(staging)) fail("SETUP_PATH_CHANGED");
+					renameSync(destination, staging);
+					fail("SETUP_SKILL_ACTIVATION_FAILED");
+				}
+			}
 			return {
 				state: "ready",
 				route: "private",
@@ -2358,10 +2617,6 @@ function runtime(options = {}) {
 			};
 		}
 	}
-	const skillRoot = options.skillDirectory ?? fileURLToPath(new URL("../", import.meta.url));
-	const managedRoot = path.join(home, ".jiguang-cli", "skills", "jiguang-skill");
-	const location = path.resolve(skillRoot);
-	const { ownedVersion, pointer } = managedIdentity(managedRoot, metadata, location);
 	const fallbackHistory = (revision) => {
 		const history = [];
 		for (const version of [pointer.current, pointer.previous]) {
@@ -2373,7 +2628,7 @@ function runtime(options = {}) {
 		}
 		return history.sort((a, b) => b.at - a.at)[0];
 	};
-	const control = pointer ? autoUpdateControl(home, managedRoot, fallbackHistory) : autoUpdateControl(home, location);
+	const control = autoUpdateControl(home, pointer ? managedRoot : location, pointer ? fallbackHistory : void 0, node);
 	function retainedHost() {
 		if (!pointer) return;
 		for (const directory of candidates()) try {
@@ -2465,23 +2720,30 @@ function runtime(options = {}) {
 			"--help",
 			"-h"
 		].includes(args[0]) || args.includes("--help") || args.includes("-h") || args[0] === "auth" && args[1] === "login" && args[2] === "status" || args[0] === "skills" && args[1] === "sources";
-		const leave = await control.enterBusiness({ immutable: Boolean(pointer) });
-		let code;
+		let leave, readonlyRuntime, code;
 		try {
-			const warm = reuseHealth(args) && (inspection || !present(sourceFile));
-			const found = pointer?.previous === metadata.cliVersion ? retainedHost() ?? selected(warm) : selected(warm) ?? retainedHost();
-			if (!found) fail("SETUP_NOT_READY");
-			const source = inspection ? { state: "not-required" } : coordinate(found.entry, agent);
+			leave = await control.enterBusiness({ immutable: Boolean(pointer) });
+		} catch (error) {
+			if (error.message !== "SETUP_STATE_NOT_WRITABLE" || !offlineKnowledge(args)) throw error;
+			readonlyRuntime = privateRuntime(true, true);
+			if (!readonlyRuntime) throw error;
+		}
+		try {
+			const warm = !readonlyRuntime && reuseHealth(args) && (inspection || !present(sourceFile));
+			const rejections = [];
+			const found = readonlyRuntime ?? (pointer?.previous === metadata.cliVersion ? retainedHost() ?? selected(warm, rejections) : selected(warm, rejections) ?? retainedHost());
+			if (!found) throw rejections[0] ?? /* @__PURE__ */ new Error("SETUP_NOT_READY");
+			const source = inspection || readonlyRuntime ? { state: "not-required" } : coordinate(found.entry, agent);
 			if (source.state === "manual-required") process.stderr.write("jiguang-skill: " + (/^SKILL_SOURCE_[A-Z_]+$/u.test(source.code) ? source.code : "SKILL_SOURCE_FAILED") + "\n");
 			if (source.restartRequired) process.stderr.write("jiguang-skill: SKILL_SOURCE_RELOAD_REQUIRED\n");
 			code = await new Promise((resolve) => {
-				const child = spawn(process.execPath, [
+				const child = spawn(node, [
 					found.entry,
 					...found.prefix ?? [],
 					...args
 				], {
 					env: {
-						...boundEnvironment(found.entry),
+						...boundEnvironment(found.entry, Boolean(readonlyRuntime)),
 						JIGUANG_NO_UPDATE_CHECK: "1"
 					},
 					stdio: "inherit",
@@ -2502,10 +2764,10 @@ function runtime(options = {}) {
 			});
 		} finally {
 			try {
-				leave();
+				leave?.();
 			} catch {}
 		}
-		if (code === 0 && args[0] === "jpush" && !inspection && !skipUpdateReminder(args) && currentWrapper()) try {
+		if (code === 0 && !readonlyRuntime && args[0] === "jpush" && !inspection && !skipUpdateReminder(args) && currentWrapper()) try {
 			(options.scheduleUpdate ?? control.schedule)(fileURLToPath(import.meta.url), ["__background-update"], {
 				...environment,
 				HOME: home,
@@ -2621,12 +2883,18 @@ if (direct) try {
 	process.exitCode = await main(process.argv.slice(2));
 } catch (error) {
 	const code = /^(?:SETUP_[A-Z_]+|NPM_UNAVAILABLE)$/u.test(error.message) ? error.message : "SETUP_FAILED";
+	const permission = ["SETUP_PERMISSION_INVALID", "NPM_UNAVAILABLE"].includes(code) ? error.permission : void 0;
 	process.stdout.write(json({
 		schemaVersion: 1,
 		state: "failed",
 		code,
+		...permission ? { permission } : {},
+		...code === "SETUP_STATE_NOT_WRITABLE" ? {
+			requiredDirectory: error.requiredDirectory,
+			message: "此命令需要写入极光 Skill 的升级协调状态目录。"
+		} : {},
 		...code === "SETUP_PUBLIC_PACKAGE_NOT_FOUND" ? { message: "公共 npm 包或指定版本不存在，可能尚未发布。请核对版本或提供已验证的本地交付包；不会自动重试、降级或切换来源。" } : {}
 	}));
 	process.exitCode = 2;
 }
-export { main, runtime };
+export { main, prepareInstalledPrivateRuntime, runtime };

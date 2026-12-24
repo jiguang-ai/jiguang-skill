@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { Buffer } from "node:buffer";
 import { randomUUID, createHash } from "node:crypto";
@@ -128,13 +128,18 @@ export function physicalDirectory(
       realpathSync(current) !== current
     )
       fail("SETUP_PATH_UNSAFE");
+    const rejectPermission = () => {
+      throw Object.assign(Error("SETUP_PERMISSION_INVALID"), {
+        permission: { path: current, mode: (stat.mode & 0o7777).toString(8).padStart(4, "0") },
+      });
+    };
     if (
       process.platform !== "win32" &&
       ((stat.uid !== 0 && stat.uid !== process.getuid?.()) ||
         ((stat.mode & 0o022) !== 0 &&
           !(stat.uid === 0 && (stat.mode & 0o1000) !== 0)))
     )
-      fail("SETUP_PERMISSION_INVALID");
+      rejectPermission();
     if (
       current === target &&
       process.platform !== "win32" &&
@@ -143,9 +148,110 @@ export function physicalDirectory(
         (privateMode &&
           (stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0)))
     )
-      fail("SETUP_PERMISSION_INVALID");
+      rejectPermission();
   }
   return true;
+}
+
+export const officialNodeVersion = "v26.15.1";
+const nodeDistribution = "node-" + officialNodeVersion + "-darwin-arm64";
+export const nodeArchiveDigest = "6c0bb15defe2f5ce840456c1fbb47a9e53a5783ae6a6da0014b73bb81f0d2d20";
+const nodeArchiveLimit = 40 * 1024 * 1024;
+
+export function trustedNodeExecutable(executable) {
+  const file = lstatSync(executable);
+  if (!physicalDirectory(path.dirname(executable)) || !file.isFile() ||
+      file.nlink !== 1 || realpathSync(executable) !== executable || (file.mode & 0o022) !== 0 ||
+      (file.uid !== 0 && file.uid !== process.getuid?.())) fail("SETUP_NODE_UNTRUSTED");
+  return executable;
+}
+
+const nodeHome = home => path.join(home, ".jiguang-cli", "data", "skill-node");
+const officialNode = home => path.join(nodeHome(home), nodeDistribution, "bin", "node");
+export const runtimeNodeVersion = (home, executable) =>
+  executable === officialNode(home) ? officialNodeVersion : process.version;
+
+export function cachedRuntimeNode(home) {
+  if (process.platform !== "darwin" || process.arch !== "arm64") return;
+  const root = nodeHome(home), release = path.join(root, nodeDistribution);
+  if (!present(release)) return;
+  if (!physicalDirectory(root, false, true) || !physicalDirectory(release)) fail("SETUP_NODE_UNTRUSTED");
+  const node = trustedNodeExecutable(officialNode(home));
+  if (!plainFile(path.join(release, ".jiguang-node-provenance"), 256).equals(nodeProof(node)))
+    fail("SETUP_NODE_UNTRUSTED");
+  return node;
+}
+
+function nodeProof(node) {
+  const stat = lstatSync(node, { bigint: true });
+  return Buffer.from([nodeArchiveDigest, stat.dev, stat.ino, stat.size, stat.ctimeNs].join("\n") + "\n");
+}
+
+/** 只有已获授权的全局双包引导可以调用。结果在私有根内单次原子就位。 */
+export async function prepareRuntimeNode(home) {
+  const current = cachedRuntimeNode(home);
+  if (current) return current;
+  if (process.platform !== "darwin" || process.arch !== "arm64") fail("SETUP_NODE_UNSUPPORTED");
+  if (process.env.npm_config_offline === "true") fail("SETUP_NODE_DOWNLOAD_OFFLINE");
+  const root = nodeHome(home);
+  physicalDirectory(root, true, true);
+  const identity = lstatSync(root);
+  const staging = mkdtempSync(path.join(root, ".staging-"));
+  const stageIdentity = lstatSync(staging);
+  const destination = path.join(root, nodeDistribution);
+  try {
+    const archive = path.join(staging, nodeDistribution + ".tar.xz");
+    let response;
+    try {
+      response = await globalThis.fetch("https://nodejs.org/dist/" + officialNodeVersion + "/" + nodeDistribution + ".tar.xz", {
+        redirect: "error", signal: globalThis.AbortSignal.timeout(90000),
+      });
+    } catch { fail("SETUP_NODE_DOWNLOAD_UNAVAILABLE"); }
+    if (!response.ok || response.redirected || !response.body || Number(response.headers.get("content-length")) > nodeArchiveLimit) {
+      await response.body?.cancel().catch(() => undefined);
+      fail("SETUP_NODE_DOWNLOAD_UNAVAILABLE");
+    }
+    const hash = createHash("sha256");
+    const handle = openSync(archive, "wx", 0o600);
+    let size = 0;
+    try {
+      for await (const chunk of response.body) {
+        size += chunk.byteLength;
+        if (size > nodeArchiveLimit) fail("SETUP_NODE_DOWNLOAD_INVALID");
+        hash.update(chunk);
+        writeFileSync(handle, chunk);
+      }
+    } catch (error) {
+      if (error.message === "SETUP_NODE_DOWNLOAD_INVALID") throw error;
+      fail("SETUP_NODE_DOWNLOAD_UNAVAILABLE");
+    } finally { closeSync(handle); }
+    if (!size || hash.digest("hex") !== nodeArchiveDigest) fail("SETUP_NODE_DOWNLOAD_INVALID");
+
+    const unpacked = spawnSync("/usr/bin/tar", ["-xJf", archive, "-C", staging], {
+      env: { PATH: "/usr/bin:/bin" }, stdio: "ignore", timeout: 30000,
+    });
+    if (unpacked.status !== 0) fail("SETUP_NODE_EXTRACTION_FAILED");
+    const extracted = path.join(staging, nodeDistribution);
+    const node = trustedNodeExecutable(path.join(extracted, "bin", "node"));
+    const version = spawnSync(node, ["--version"], { env: { PATH: "/usr/bin:/bin" }, encoding: "utf8", timeout: 10000 });
+    if (version.status !== 0 || version.stdout.trim() !== officialNodeVersion) fail("SETUP_NODE_EXTRACTION_FAILED");
+    writeFileSync(path.join(extracted, ".jiguang-node-provenance"), nodeProof(node), { mode: 0o600, flag: "wx" });
+    const beforeCommit = lstatSync(root);
+    if (beforeCommit.dev !== identity.dev || beforeCommit.ino !== identity.ino || !physicalDirectory(root, false, true))
+      fail("SETUP_PATH_CHANGED");
+    try { renameSync(extracted, destination); }
+    catch (error) {
+      // 其它安装已原子提交同一制品。仅可复用通过既有信任检查的结果。
+      if (!["EEXIST", "ENOTEMPTY"].includes(error.code) || !cachedRuntimeNode(home)) throw error;
+    }
+    return cachedRuntimeNode(home);
+  } finally {
+    const parent = lstatSync(root, { throwIfNoEntry: false });
+    const stage = lstatSync(staging, { throwIfNoEntry: false });
+    if (parent?.dev === identity.dev && parent.ino === identity.ino &&
+        stage?.dev === stageIdentity.dev && stage.ino === stageIdentity.ino)
+      rmSync(staging, { recursive: true, force: true });
+  }
 }
 
 // CLI 与独立 Skill 使用相同的用户策略。只有文件确实不存在才使用默认值。
@@ -176,7 +282,7 @@ export function updateHint(reason) {
   }
 }
 
-export function autoUpdateControl(home, installation, history) {
+export function autoUpdateControl(home, installation, history, executable = process.execPath) {
   const root = path.join(home, ".jiguang-cli", "state", "auto-update");
   const key = createHash("sha256").update(installation).digest("hex");
   const policyFile = path.join(root, "policy.json");
@@ -320,12 +426,20 @@ export function autoUpdateControl(home, installation, history) {
     const worker = snapshot(lockFile)?.owner;
     if (worker?.pid === pid) claim(policy().revision, worker)?.close();
   }
+  // 只转换获取读者锁时的系统权限错误，保留不安全路径或升级竞争的原诊断。
+  function businessStateAccess(operation) {
+    try { return operation(); }
+    catch (error) {
+      if (!["EACCES","EPERM","EROFS"].includes(error.code)) throw error;
+      throw Object.assign(new Error("SETUP_STATE_NOT_WRITABLE"), {requiredDirectory:"~/.jiguang-cli/state/auto-update"});
+    }
+  }
   async function enterBusiness({immutable=false}={}) {
-    physicalDirectory(readers,true,true);
+    businessStateAccess(() => physicalDirectory(readers,true,true));
     const owner = useToken();
     const file = path.join(readers,owner.nonce);
     for (;;) {
-      if (!publish(file,owner)) fail("SETUP_UPGRADE_BUSY");
+      if (!businessStateAccess(() => publish(file,owner))) fail("SETUP_UPGRADE_BUSY");
       const writer = snapshot(switching);
       if (!writer) return () => release(file,owner.nonce);
       release(file,owner.nonce);
@@ -366,7 +480,7 @@ export function autoUpdateControl(home, installation, history) {
       if (["up-to-date","up_to_date","local_newer","manual-required","needs-channel-update"].includes(last.state) &&
           Date.now()>=last.at && Date.now()-last.at<86400000) return;
     }
-    const child=spawn(process.execPath,[entry,...args,current.revision],{
+    const child=spawn(executable,[entry,...args,current.revision],{
       detached:true,windowsHide:true,stdio:"ignore",shell:false,env:environment
     });
     child.once("error",()=>{});child.unref();
