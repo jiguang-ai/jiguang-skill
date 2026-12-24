@@ -153,9 +153,9 @@ export function physicalDirectory(
   return true;
 }
 
-const officialNodeVersion = "v26.15.1";
+export const officialNodeVersion = "v26.15.1";
 const nodeDistribution = "node-" + officialNodeVersion + "-darwin-arm64";
-const nodeArchiveDigest = "6c0bb15defe2f5ce840456c1fbb47a9e53a5783ae6a6da0014b73bb81f0d2d20";
+export const nodeArchiveDigest = "6c0bb15defe2f5ce840456c1fbb47a9e53a5783ae6a6da0014b73bb81f0d2d20";
 const nodeArchiveLimit = 40 * 1024 * 1024;
 
 export function trustedNodeExecutable(executable) {

@@ -277,7 +277,7 @@ async function prepareRuntimeNode(home) {
 		} finally {
 			closeSync(handle);
 		}
-		if (!size || hash.digest("hex") !== nodeArchiveDigest) fail$2("SETUP_NODE_DOWNLOAD_INVALID");
+		if (!size || hash.digest("hex") !== "6c0bb15defe2f5ce840456c1fbb47a9e53a5783ae6a6da0014b73bb81f0d2d20") fail$2("SETUP_NODE_DOWNLOAD_INVALID");
 		if (spawnSync("/usr/bin/tar", [
 			"-xJf",
 			archive,
@@ -295,7 +295,7 @@ async function prepareRuntimeNode(home) {
 			encoding: "utf8",
 			timeout: 1e4
 		});
-		if (version.status !== 0 || version.stdout.trim() !== officialNodeVersion) fail$2("SETUP_NODE_EXTRACTION_FAILED");
+		if (version.status !== 0 || version.stdout.trim() !== "v26.15.1") fail$2("SETUP_NODE_EXTRACTION_FAILED");
 		writeFileSync(path.join(extracted, ".jiguang-node-provenance"), nodeProof(node), {
 			mode: 384,
 			flag: "wx"
@@ -1961,7 +1961,8 @@ function releaseBundle(directory, metadata) {
 		root,
 		manifestDigest: hash(manifestBytes),
 		files,
-		buildTarget: manifest.buildTarget ?? "release"
+		buildTarget: manifest.buildTarget ?? "release",
+		activateBundledSkills: manifest.buildTarget === "release" && manifest.checksumScope === "cli-archive"
 	};
 }
 function npmIdentity(filename) {
@@ -2288,6 +2289,7 @@ function runtime(options = {}) {
 			npmVersion: npmState.version,
 			npmDigest: npmState.digest,
 			source: bundle ? "local-release" : "public-npm",
+			...bundle?.activateBundledSkills ? { managedSkills: "activate-bundled" } : {},
 			...bundle ? {
 				bundleDigest: bundle.manifestDigest,
 				packages: bundle.files.map(({ name, version, sha256 }) => ({
@@ -2520,12 +2522,30 @@ function runtime(options = {}) {
 				mode: 384,
 				flag: "wx"
 			});
+			const activate = report.plan.managedSkills === "activate-bundled";
+			if (activate) {
+				if (found.productDirectory !== path.join(staging, "node_modules", "@jiguang_organization/product-jpush")) fail("SETUP_PRODUCT_CONFLICT");
+				verifyReleasePackage(found.directory);
+				verifyReleasePackage(found.productDirectory);
+			}
+			if (activate) plainFile(path.join(found.directory, "dist", "bootstrap.js"));
 			rmSync(path.join(staging, ".packages"), {
 				recursive: true,
 				force: true
 			});
 			if (!rootUnchanged() || !ownStaging() || present(destination)) fail("SETUP_PATH_CHANGED");
 			renameSync(staging, destination);
+			if (activate) {
+				const bootstrap = path.join(destination, path.relative(staging, found.directory), "dist", "bootstrap.js");
+				const result = execute(bootstrap, ["--private-bundled-skills"], boundEnvironment(found.entry));
+				if (result.status !== 0) {
+					if (result.status === null || result.stdout.trim() === "SKILL_PRIVATE_RESTORE_FAILED") fail("SETUP_SKILL_RESTORE_FAILED");
+					const current = lstatSync(destination);
+					if (!rootUnchanged() || current.isSymbolicLink() || current.dev !== stagingIdentity.dev || current.ino !== stagingIdentity.ino || present(staging)) fail("SETUP_PATH_CHANGED");
+					renameSync(destination, staging);
+					fail("SETUP_SKILL_ACTIVATION_FAILED");
+				}
+			}
 			return {
 				state: "ready",
 				route: "private",
